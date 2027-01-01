@@ -1,0 +1,8 @@
+{
+  "name": "客服",
+  "wechat": "godspeedyeager999",
+  "feishu": "搜索昵称「谋世之战」添加我",
+  "feishu_webhook": "",
+  "hours": "有问题随时留言，看到第一时间跟进",
+  "note": "点下方提交后会自动整理报错诊断报告并复制（已抹掉电脑用户名和密钥），直接粘贴发给客服或提 GitHub Issue 即可，不用拍屏幕。"
+}

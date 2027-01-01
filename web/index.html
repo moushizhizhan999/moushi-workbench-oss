@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>谋世工作台 · 开源免费版</title>
+  <link rel="icon" type="image/png" href="/icon.png" />
+  <link rel="stylesheet" href="/styles.css?v=oss1" />
+  <link rel="stylesheet" href="/theme-moushi.css?v=oss1" />
+  <link rel="stylesheet" href="/oss-lock.css?v=oss4" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Moushi Command Topbar (original title-led layout, no cloned omni-bar or fake dots) -->
+    <header class="topbar topbar--moushi">
+      <div class="topbar-left">
+        <button class="icon-btn" id="btnToggleSidebar" title="折叠/展开导航">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+        </button>
+        <div class="top-crumbs" id="topCrumbs">
+          <span class="crumb-mod">选题库</span>
+          <span class="crumb-sep">/</span>
+          <span class="crumb-page">首页</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button class="btn-palette-trigger" id="btnOpenPalette" title="入卷 / 跳转 / 搜索 (⌘K)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span>入卷 · 快捷指令</span>
+          <kbd>⌘K</kbd>
+        </button>
+        <button class="btn btn-xs btn-danger" id="btnTopFeedback" title="联系客服 · 一键生成报错诊断报告" style="font-weight:600;">⚠ 报错 / 反馈</button>
+        <button class="top-status-pill" id="btnOpenLogs" title="查看运行日志">
+          <span class="status-dot" id="footerDot"></span>
+          <span id="footerStatus">待命</span>
+        </button>
+        <button class="footer-stop top-stop-btn" id="btnStopTasks" title="停止全部运行中任务">停止</button>
+        <button class="btn btn-ghost btn-sm" id="btnTopSync" title="重新扫描本地原稿、逐字稿与脚本">刷新库</button>
+        <button class="model-pill" id="btnTopModel" title="打开模型与本地工具设置">
+          <span class="dot-model"></span>
+          <span id="topModelLabel">本地引擎 (0 元)</span>
+          <span class="tag" id="topModelTag">Auto</span>
+        </button>
+        <button class="icon-btn" id="btnTopVault" title="打开知识沉淀">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.7.5 1 1.3 1 2.3h6c0-1 .3-1.8 1-2.3A7 7 0 0 0 12 2z"/></svg>
+        </button>
+        <button class="btn btn-primary btn-sm top-ai-btn" id="btnToggleAI" title="打开/收起谋士副驾驶">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8L20 10.7l-6.1 1.9L12 18.5l-1.9-5.9L4 10.7l6.1-1.9z"/></svg>
+          <span>谋士</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace Body -->
+    <div class="workspace">
+      <!-- Unified Waterfall Tree Sidebar -->
+      <aside class="sidebar sidebar--tree" id="sidebar"></aside>
+
+      <!-- Dynamic Main Pane -->
+      <main class="main-pane" id="mainPane"></main>
+
+      <!-- Floating Translucent Copilot Drawer: 谋士 -->
+      <aside class="ai-drawer ai-drawer--floating hidden" id="aiDrawer">
+        <div class="ai-head">
+          <div class="ai-head-title">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8L20 10.7l-6.1 1.9L12 18.5l-1.9-5.9L4 10.7l6.1-1.9z"/></svg>
+            谋士 · 随行副驾驶
+          </div>
+          <div class="flex items-center gap-2">
+            <button class="icon-btn" id="btnAiClear" title="新建对话">+</button>
+            <button class="icon-btn" id="btnAiClose" title="收起谋士">×</button>
+          </div>
+        </div>
+        <div class="ai-msgs" id="aiMsgs"></div>
+        <div class="ai-input-wrap" style="position:relative;">
+          <div id="aiSuggestMenu" class="ai-suggest-menu hidden"></div>
+          <div id="aiBindSlot" class="flex gap-2" style="flex-wrap:wrap;margin-bottom:4px;"></div>
+          <div class="ai-textarea-box">
+            <textarea id="aiInput" placeholder="交代指令，支持 / 选技能、@ 引用素材或博主…"></textarea>
+            <div class="ai-input-foot">
+              <select class="select ai-model-select" id="aiModelSelect" title="快捷切换模型">
+                <option value="none::">本地引擎 (0 元)</option>
+              </select>
+              <button class="btn btn-primary btn-xs btn-pill" id="btnAiSend">发令 ↵</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Global Command Palette (⌘K) -->
+  <div class="palette-mask hidden" id="cmdPaletteMask">
+    <div class="palette-card" id="cmdPaletteCard">
+      <div class="palette-input-row">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="cmdPaletteInput" type="text" placeholder="粘贴视频/博主链接直接入卷，或输入页面名跳转…" autocomplete="off" />
+        <kbd>ESC</kbd>
+      </div>
+      <div class="palette-list" id="cmdPaletteList"></div>
+    </div>
+  </div>
+
+  <!-- Global Modal Container -->
+  <div class="modal-mask hidden" id="modalMask">
+    <div class="modal-card" id="modalCard">
+      <div class="modal-head">
+        <h3 id="modalTitle">弹窗</h3>
+        <button class="icon-btn" id="modalClose">×</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-foot" id="modalFoot"></div>
+    </div>
+  </div>
+
+  <!-- Floating Bottom-Right Logs Button -->
+  <button class="floating-logs-btn" id="btnFloatingLogs" onclick="openLogsModal('')" title="查看后台运行日志与任务进度">
+    <span class="status-dot" id="floatingLogsDot"></span>
+    <span>后台运行日志</span>
+  </button>
+
+  <!-- Toasts -->
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script src="/app.js?v=oss8"></script>
+  <script src="/views-radar.js?v=oss3"></script>
+  <script src="/views-extra.js?v=oss2"></script>
+  <script src="/collect-notes.js?v=oss2"></script>
+</body>
+</html>
