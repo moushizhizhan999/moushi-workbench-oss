@@ -1075,7 +1075,8 @@ const VIRAL_STATE = {
   plat: "douyin",
   sort: "likes",
   limit: 5,
-  cmtLimit: 5,
+  cmtLimit: 10,
+  cmtSort: "hot", // hot | latest
   items: [],
   pool: [],
   disliked: [],
@@ -1084,7 +1085,7 @@ const VIRAL_STATE = {
   lastRefilledUrl: "",
   lastRefilledLabel: "新补进",
   activeTag: "",
-  durFilter: "all", // all | le60 | 60_180 | 180_600 | gt600
+  durFilter: "le60", // le60 (default) | all | 60_180 | 180_600 | gt600
   refilling: false,
   loading: false,
   lastErr: "",
@@ -1095,8 +1096,31 @@ const VIRAL_STATE = {
   cmtCache: new Map(),
   cmtInflight: new Set(),
   playCache: new Map(),
+  seenUrls: new Set(),
 };
+(function _restoreViralSeenUrls() {
+  try {
+    const raw = localStorage.getItem("moushi_viral_seen_v1");
+    if (!raw) return;
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) {
+      for (const u of arr) if (u) VIRAL_STATE.seenUrls.add(String(u));
+    }
+  } catch (_) {}
+})();
+function _saveViralSeenUrls() {
+  try {
+    const arr = [...VIRAL_STATE.seenUrls];
+    localStorage.setItem("moushi_viral_seen_v1", JSON.stringify(arr.slice(-500)));
+  } catch (_) {}
+}
+function _viralSeenKey(url) {
+  return String(url || "").trim().split("?")[0];
+}
 const _VS_COUNT_CHOICES = [5, 10, 15, 20];
+function _vsSnapCmtLimit(v) {
+  return Number(v) >= 15 ? 20 : 10;
+}
 function _vsSnapCount(v, fallback = 5) {
   const n = Number(v || fallback);
   if (_VS_COUNT_CHOICES.includes(n)) return n;
@@ -1112,11 +1136,15 @@ function _viralFmtNow() {
 function _viralPlatLabel(plat) {
   const p = String(plat || "").toLowerCase();
   if (p === "bilibili" || p === "b站" || p === "b") return "B站";
+  if (p === "douyin_article" || p === "dy_article" || p === "抖音图文") return "抖音图文";
+  if (p === "xiaohongshu_video" || p === "xhs_video" || p === "小红书视频") return "小红书视频";
+  if (p === "xiaohongshu_article" || p === "xhs_article" || p === "小红书文章" || p === "小红书图文") return "小红书图文";
   if (p === "xiaohongshu" || p === "小红书" || p === "xhs") return "小红书";
   return "抖音";
 }
 function _viralSortLabel(sort, plat) {
   if (String(sort || "likes") === "default") return "综合排序";
+  if (String(sort || "likes") === "latest") return "最新时间";
   return (String(plat || "") === "bilibili" || String(plat || "") === "B站") ? "最多播放" : "最多点赞";
 }
 function _friendlyCmtErr(raw) {
@@ -1161,10 +1189,10 @@ function pushViralHistory(entry) {
       const saved = JSON.parse(raw);
       if (saved && typeof saved === "object") {
         if (typeof saved.kw === "string") VIRAL_STATE.kw = saved.kw;
-        if (saved.plat) VIRAL_STATE.plat = saved.plat;
+        if (saved.plat) VIRAL_STATE.plat = (saved.plat === "xiaohongshu_article" || saved.plat === "douyin_article") ? "douyin" : (saved.plat === "xiaohongshu" ? "xiaohongshu_video" : saved.plat);
         if (saved.sort) VIRAL_STATE.sort = saved.sort;
         if (saved.limit) VIRAL_STATE.limit = _vsSnapCount(saved.limit, 5);
-        if (saved.cmtLimit) VIRAL_STATE.cmtLimit = _vsSnapCount(saved.cmtLimit, 5);
+        if (saved.cmtLimit) VIRAL_STATE.cmtLimit = _vsSnapCmtLimit(saved.cmtLimit);
         if (Array.isArray(saved.items)) VIRAL_STATE.items = saved.items;
         if (Array.isArray(saved.pool)) VIRAL_STATE.pool = saved.pool;
         if (typeof saved.lastSearchUrl === "string") VIRAL_STATE.lastSearchUrl = saved.lastSearchUrl;
@@ -1201,7 +1229,22 @@ function saveViralCmtCache() {
       if (!v || v.loading || v.error) continue;
       if ((v.items || []).length === 0 && !v.skipped) continue;
       if (v.ts && now - v.ts > 24 * 3600 * 1000) continue;
-      out[k] = { items: v.items || [], exhausted: !!v.exhausted, total_comments: Number(v.total_comments || 0), cached: true, skipped: !!v.skipped, note: v.note || "", ts: v.ts || now };
+      out[k] = {
+        items: v.items || [],
+        items_hot: Array.isArray(v.items_hot) ? v.items_hot : undefined,
+        items_latest: Array.isArray(v.items_latest) ? v.items_latest : undefined,
+        hot_topics: Array.isArray(v.hot_topics) ? v.hot_topics : [],
+        sampled_count: Number(v.sampled_count || 0),
+        exhausted: !!v.exhausted,
+        total_comments: Number(v.total_comments || 0),
+        native_latest: !!v.native_latest,
+        article_desc: String(v.article_desc || ""),
+        article_date: String(v.article_date || ""),
+        cached: true,
+        skipped: !!v.skipped,
+        note: v.note || "",
+        ts: v.ts || now,
+      };
       if (++cnt >= 120) break;
     }
     localStorage.setItem("moushi_viral_cmt_cache_v1", JSON.stringify(out));
@@ -1217,11 +1260,92 @@ function saveViralCmtCache() {
       for (const [k, v] of Object.entries(obj)) {
         if (!v || typeof v !== "object") continue;
         if (v.ts && now - v.ts > 24 * 3600 * 1000) continue;
-        VIRAL_STATE.cmtCache.set(k, { items: Array.isArray(v.items) ? v.items : [], exhausted: !!v.exhausted, total_comments: Number(v.total_comments || 0), cached: true, skipped: !!v.skipped, note: v.note || "", ts: v.ts || now });
+        // 清理旧版本误标为 skipped 的小红书缓存，确保点开就能抓真实评论与正文
+        if (v.skipped && /xiaohongshu\.com/i.test(k)) continue;
+        VIRAL_STATE.cmtCache.set(k, {
+          items: Array.isArray(v.items) ? v.items : [],
+          items_hot: Array.isArray(v.items_hot) ? v.items_hot : undefined,
+          items_latest: Array.isArray(v.items_latest) ? v.items_latest : undefined,
+          hot_topics: Array.isArray(v.hot_topics) ? v.hot_topics : [],
+          sampled_count: Number(v.sampled_count || 0),
+          exhausted: !!v.exhausted,
+          total_comments: Number(v.total_comments || 0),
+          native_latest: !!v.native_latest,
+          article_desc: String(v.article_desc || ""),
+          article_date: String(v.article_date || ""),
+          cached: true,
+          skipped: !!v.skipped,
+          note: v.note || "",
+          ts: v.ts || now,
+        });
       }
     }
   } catch (_) {}
 })();
+
+/* ==================== 评论排序 / 高频词 / 时间展示共用工具 ==================== */
+function _wbPickCmtRows(st, sortMode) {
+  if (!st) return [];
+  const mode = sortMode === "latest" ? "latest" : "hot";
+  if (mode === "latest" && Array.isArray(st.items_latest) && st.items_latest.length) {
+    return st.items_latest;
+  }
+  if (mode === "hot" && Array.isArray(st.items_hot) && st.items_hot.length) {
+    return st.items_hot;
+  }
+  const base = Array.isArray(st.items) ? [...st.items] : [];
+  if (mode === "latest") {
+    base.sort((a, b) => (Number(b.create_time || 0) - Number(a.create_time || 0)) || (Number(b.likes || 0) - Number(a.likes || 0)));
+  } else {
+    base.sort((a, b) => ((Number(b.likes || 0) + Number(b.replies || 0) * 5) - (Number(a.likes || 0) + Number(a.replies || 0) * 5)) || (Number(b.likes || 0) - Number(a.likes || 0)));
+  }
+  return base;
+}
+function _wbCmtTopicsHtml(st) {
+  const topics = Array.isArray(st?.hot_topics) ? st.hot_topics : [];
+  if (!topics.length) return "";
+  return `<div class="vs-cmt-topics"><span class="vs-cmt-topics-lbl">重复提及</span>` +
+    topics.slice(0, 5).map((t) => `<span class="vs-cmt-topic-pill">#${esc(t.term)} <b>×${t.count}</b></span>`).join("") +
+    `</div>`;
+}
+function _wbCmtMetaRight(c) {
+  const rp = Number(c?.replies || 0);
+  const ts = String(c?.time_text || "").trim();
+  const rpHtml = rp > 0 ? `<span class="vs-cmt-replies" title="回复数（讨论度）">💬 ${esc(c.replies_text || rp)}</span>` : "";
+  const tsHtml = ts ? `<span class="vs-cmt-time" title="评论发布时间">${esc(ts)}</span>` : "";
+  return `<span class="vs-cmt-meta-r"><span class="vs-cmt-likes">👍 ${esc(c.likes_text || c.likes || 0)}</span>${rpHtml}${tsHtml}</span>`;
+}
+function _wbCmtHeadHtml(st, sortMode, shownLen, scopeAttr = "") {
+  const mode = sortMode === "latest" ? "latest" : "hot";
+  const sampled = Number(st?.sampled_count || 0);
+  const total = Number(st?.total_comments || 0);
+  const scopeNote = (sampled > 0 && total > sampled)
+    ? `采样 ${sampled}/${total} 条`
+    : (st?.native_latest && mode === "latest" ? "官方最新" : (st?.cached ? "已缓存" : "实时"));
+  const title = mode === "latest" ? `🕒 最新 TOP ${shownLen}` : `🔥 热评 TOP ${shownLen}`;
+  const sw = scopeAttr
+    ? `<span class="vs-cmt-sort-row" ${scopeAttr}><button type="button" class="vs-cmt-sort-btn${mode === "hot" ? " is-active" : ""}" data-cmt-sort="hot" title="按赞数 + 回复讨论度排，并统计重复提及词">热评</button><button type="button" class="vs-cmt-sort-btn${mode === "latest" ? " is-active" : ""}" data-cmt-sort="latest" title="按发布时间从最新往回倒排">最新</button></span>`
+    : "";
+  return `<div class="vs-cmt-head"><span class="vs-cmt-head-l"><span>${title}</span><span class="vs-cmt-scope">${esc(scopeNote)}</span></span>${sw}</div>`;
+}
+function _wbMergeCmtRes(res, prevSt = null) {
+  return {
+    items: Array.isArray(res?.items) ? res.items : [],
+    items_hot: Array.isArray(res?.items_hot) ? res.items_hot : (Array.isArray(prevSt?.items_hot) ? prevSt.items_hot : undefined),
+    items_latest: Array.isArray(res?.items_latest) ? res.items_latest : (Array.isArray(prevSt?.items_latest) ? prevSt.items_latest : undefined),
+    hot_topics: Array.isArray(res?.hot_topics) ? res.hot_topics : (Array.isArray(prevSt?.hot_topics) ? prevSt.hot_topics : []),
+    sampled_count: Number(res?.sampled_count || prevSt?.sampled_count || 0),
+    exhausted: !!res?.exhausted,
+    total_comments: Number(res?.total_comments || prevSt?.total_comments || 0),
+    native_latest: !!res?.native_latest,
+    article_desc: String(res?.article_desc || prevSt?.article_desc || ""),
+    article_date: String(res?.article_date || prevSt?.article_date || ""),
+    cached: !!res?.cached,
+    skipped: !!res?.skipped,
+    note: res?.note || "",
+    ts: Date.now(),
+  };
+}
 function saveViralState() {
   try {
     localStorage.setItem("moushi_viral_state_v1", JSON.stringify({
@@ -1230,6 +1354,7 @@ function saveViralState() {
       sort: VIRAL_STATE.sort,
       limit: VIRAL_STATE.limit,
       cmtLimit: VIRAL_STATE.cmtLimit,
+      cmtSort: VIRAL_STATE.cmtSort,
       items: VIRAL_STATE.items,
       pool: VIRAL_STATE.pool,
       lastSearchUrl: VIRAL_STATE.lastSearchUrl,
@@ -1248,22 +1373,18 @@ async function renderViralSearch(container) {
     if (st.loading) return `<div class="vs-cmt-hint">正在读取最多点赞评论…</div>`;
     if (st.error) return `<div class="vs-cmt-hint" style="color:#FCA5A5;">${esc(_friendlyCmtErr(st.error))}</div>`;
     if (st.skipped) return `<div class="vs-cmt-hint">该平台暂不支持自动热评，可点右侧观看原片</div>`;
-    const rows = (st.items || []).slice(0, S.cmtLimit);
+    const rows = _wbPickCmtRows(st, S.cmtSort).slice(0, S.cmtLimit);
     if (!rows.length) return `<div class="vs-cmt-hint">暂未读到可见评论</div>`;
-    return `
-      <div class="vs-cmt-head">
-        <span>🔥 最火评论 TOP ${rows.length}</span>
-        <span>${st.cached ? "已缓存" : "实时"}</span>
-      </div>
-      ${rows.map((c) => `
+    return _wbCmtHeadHtml(st, S.cmtSort, rows.length) +
+      (S.cmtSort === "hot" ? _wbCmtTopicsHtml(st) : "") +
+      rows.map((c) => `
         <div class="vs-cmt-item">
           <div class="vs-cmt-meta">
             <span>${esc(c.author || "网友")}</span>
-            <span class="vs-cmt-likes">👍 ${esc(c.likes_text || c.likes || 0)}</span>
+            ${_wbCmtMetaRight(c)}
           </div>
           <div>${esc(c.content)}</div>
-        </div>`).join("")}
-    `;
+        </div>`).join("");
   }
 
   async function ensureHoverComments(url, popEl, opts = {}) {
@@ -1297,19 +1418,13 @@ async function renderViralSearch(container) {
     try {
       const res = await api("/api/viral-comments", {
         method: "POST",
-        body: JSON.stringify({ url, limit: S.cmtLimit, include_play: needPlay }),
+        body: JSON.stringify({ url, limit: S.cmtLimit, include_play: needPlay, sort: S.cmtSort || "hot" }),
       });
       if (needCmt) {
         if (!res.ok) {
           cmtCache.set(url, { error: res.error || "读取失败", items: [] });
         } else {
-          cmtCache.set(url, {
-            items: res.items || [],
-            exhausted: !!res.exhausted,
-            total_comments: Number(res.total_comments || 0),
-            cached: !!res.cached,
-            ts: Date.now(),
-          });
+          cmtCache.set(url, _wbMergeCmtRes(res, prev));
           saveViralCmtCache();
         }
       }
@@ -1325,7 +1440,8 @@ async function renderViralSearch(container) {
         _applyCardReadyDom(url);
         if (S.hoverUrl === url) {
           const hit = S.items.find((x) => x.url === url);
-          if (hit) _renderHoverStage(hit, { stageCmtOnly: !needPlay });
+          const isXhs = Boolean(hit && (/xiaohongshu\.com/i.test(url) || hit.platform === "小红书文章"));
+          if (hit) _renderHoverStage(hit, { stageCmtOnly: !(needPlay || isXhs) });
         }
       }
     }
@@ -1378,11 +1494,29 @@ async function renderViralSearch(container) {
   }
 
   function _vsCardBadgeInfo(url) {
+    if (url && S.seenUrls.has(_viralSeenKey(url))) {
+      return { cls: "vs-is-seen", txt: "✓ 已看过" };
+    }
     const st = url ? cmtCache.get(url) : null;
     if (st && st.loading) return { cls: "vs-is-loading", txt: "⏳ 加载中" };
     if (st && (st.items || []).length > 0) return { cls: "vs-is-ready", txt: "✓ 已就绪 · 点开看" };
     if (st) return { cls: "vs-cmt-warn", txt: "暂无热评 · 点开看原片" };
     return { cls: "", txt: "点开看原片 · 读热评" };
+  }
+  function _markViralSeen(url) {
+    const key = _viralSeenKey(url);
+    if (!key) return;
+    if (!S.seenUrls.has(key)) {
+      S.seenUrls.add(key);
+      _saveViralSeenUrls();
+    }
+    container.querySelectorAll("[data-vscard]").forEach((card) => {
+      if (_viralSeenKey(card.dataset.vsurl) !== key) return;
+      card.classList.remove("vs-is-loading", "vs-is-ready", "vs-cmt-warn");
+      card.classList.add("vs-is-seen");
+      const bd = card.querySelector(".vs-ready-badge");
+      if (bd) bd.textContent = "✓ 已看过";
+    });
   }
 
   function _applyCardReadyDom(url) {
@@ -1393,6 +1527,7 @@ async function renderViralSearch(container) {
       card.classList.toggle("vs-is-ready", bi.cls === "vs-is-ready");
       card.classList.toggle("vs-cmt-warn", bi.cls === "vs-cmt-warn");
       card.classList.toggle("vs-is-loading", bi.cls === "vs-is-loading");
+      card.classList.toggle("vs-is-seen", bi.cls === "vs-is-seen");
       const bd = card.querySelector(".vs-ready-badge");
       if (bd) bd.textContent = bi.txt;
       const pop = card.querySelector(".vs-cmt-pop");
@@ -1413,20 +1548,27 @@ async function renderViralSearch(container) {
     const stage = document.getElementById("vsHoverStage");
     if (!stage || !it) return;
     S.hoverUrl = it.url || "";
+    if (!opts.stageCmtOnly && it.url) {
+      _markViralSeen(it.url);
+    }
     container.querySelectorAll("[data-vscard]").forEach((c) => c.classList.toggle("vs-is-hovered", !!S.hoverUrl && c.dataset.vsurl === S.hoverUrl));
     const titleEl = document.getElementById("vsHsTitle");
     const metaEl = document.getElementById("vsHsMeta");
     const badgeEl = document.getElementById("vsHsBadge");
     const cmtEl = document.getElementById("vsHsCmts");
     const vidEl = document.getElementById("vsHsVid");
-    const modalBtn = document.getElementById("btnVsHsModal");
+    const swapBtn = document.getElementById("btnVsHsSwap");
+    const stageAside = document.getElementById("vsHoverStage");
+    const isXhsVid = Boolean(it && (it.platform === "小红书视频" || (/xiaohongshu\.com\//i.test(String(it.url || "")) && it.content_type === "视频")));
+    const isNoteMode = Boolean(!isXhsVid && it && (it.platform === "小红书文章" || it.platform === "小红书图文" || it.platform === "抖音图文" || it.content_type === "图文" || /xiaohongshu\.com\/|douyin\.com\/note\//i.test(String(it.url || ""))));
+    if (stageAside) stageAside.classList.toggle("is-note-mode", isNoteMode);
     const st = it.url ? cmtCache.get(it.url) : null;
     const loading = Boolean(st && st.loading);
     const hasComments = Boolean(!loading && st && (st.items || []).length > 0);
-    if (titleEl) titleEl.textContent = it.title || "爆款视频";
+    if (titleEl) titleEl.textContent = it.title || "爆款内容";
     if (metaEl) metaEl.textContent = `${it.platform || "抖音"} · ${it.author || "博主"} · ${_vsMetricText(it)}（0 下载 · 免额度）`;
     if (badgeEl) badgeEl.textContent = loading ? "读热评中…" : (hasComments ? "已就绪" : (st ? "暂无热评" : "待读取"));
-    if (modalBtn) modalBtn.classList.remove("hidden");
+    if (swapBtn) swapBtn.classList.remove("hidden");
     if (cmtEl) {
       if (loading) {
         cmtEl.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:8px;padding:24px 8px;color:var(--muted);font-size:12px;text-align:center;"><div class="vs-spin"></div><span>正在读取最多点赞评论…</span></div>`;
@@ -1439,9 +1581,40 @@ async function renderViralSearch(container) {
       } else if (!(st?.items || []).length) {
         cmtEl.innerHTML = `<div class="text-xs text-muted">暂未读到可见热评</div>`;
       } else {
-        const shownRows = (st.items || []).slice(0, S.cmtLimit);
-        cmtEl.innerHTML = `<div class="vs-cmt-head"><span>🔥 最火评论 TOP ${shownRows.length}</span><span>${st.cached ? "已缓存" : "实时"}</span></div>` +
-          shownRows.map((c) => `<div class="vs-cmt-item"><div class="vs-cmt-meta"><span>${esc(c.author || "网友")}</span><span class="vs-cmt-likes">👍 ${esc(c.likes_text || c.likes || 0)}</span></div><div>${esc(c.content)}</div></div>`).join("");
+        const shownRows = _wbPickCmtRows(st, S.cmtSort).slice(0, S.cmtLimit);
+        cmtEl.innerHTML = _wbCmtHeadHtml(st, S.cmtSort, shownRows.length, `data-vs-cmtsort-scope="stage"`) +
+          (S.cmtSort === "hot" ? _wbCmtTopicsHtml(st) : "") +
+          shownRows.map((c) => `<div class="vs-cmt-item"><div class="vs-cmt-meta"><span>${esc(c.author || "网友")}</span>${_wbCmtMetaRight(c)}</div><div>${esc(c.content)}</div></div>`).join("");
+        cmtEl.querySelectorAll("[data-cmt-sort]").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const nextSort = btn.dataset.cmtSort === "latest" ? "latest" : "hot";
+            S.cmtSort = nextSort;
+            saveViralState();
+            const selEl = document.getElementById("vsCmtSort");
+            if (selEl) selEl.value = nextSort;
+            const isBili = /bilibili\.com/i.test(it.url || "");
+            if (isBili && nextSort === "latest" && !st.native_latest) {
+              cmtCache.delete(it.url);
+              ensureHoverComments(it.url, null, { includePlay: false });
+            } else {
+              _renderHoverStage(it, { stageCmtOnly: true });
+            }
+            container.querySelectorAll("[data-vscard]").forEach((c) => {
+              const u2 = c.dataset.vsurl;
+              const pop = c.querySelector(".vs-cmt-pop");
+              if (pop && u2) pop.innerHTML = renderCmtPopHtml(u2);
+            });
+          });
+        });
+      }
+    }
+    if (typeof _syncVsTransBox === "function") {
+      if (isNoteMode) {
+        const tb = document.getElementById("vsHsTransBox");
+        if (tb) tb.classList.add("hidden");
+      } else if (it && it.url) {
+        _syncVsTransBox(it.url);
       }
     }
     if (vidEl && !opts.stageCmtOnly) {
@@ -1453,20 +1626,41 @@ async function renderViralSearch(container) {
         const em = `https://player.bilibili.com/player.html?bvid=${bv[1]}&autoplay=1&high_quality=1`;
         if (vidEl.dataset.curSrc !== em) {
           vidEl.dataset.curSrc = em;
-          vidEl.innerHTML = `<iframe src="${esc(em)}" referrerpolicy="no-referrer" allowfullscreen allow="autoplay; fullscreen; encrypted-media"></iframe>`;
+          vidEl.innerHTML = `<div style="position:relative;width:100%;height:100%;background:#0b0d12;">${it.cover ? `<img src="${esc(it.cover)}" alt="" referrerpolicy="no-referrer" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;opacity:0.35;pointer-events:none;" />` : ""}<div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:#E5E7EB;font-size:12px;text-align:center;padding:12px;pointer-events:none;"><div class="vs-spin"></div><div>B站播放器加载中…<br/><span class="text-xs text-muted">收录进本地仓库后可开启 1x / 1.5x / 2x 倍速播放</span></div></div><a class="btn btn-xs" href="${esc(u)}" target="_blank" rel="noopener" style="position:absolute;top:8px;right:8px;z-index:4;background:rgba(12,15,22,0.82);border-color:rgba(223,186,116,0.5);color:#F7E3B5;">原站 ↗</a><iframe src="${esc(em)}" loading="eager" referrerpolicy="no-referrer" allowfullscreen allow="autoplay; fullscreen; encrypted-media" style="position:relative;z-index:2;width:100%;height:100%;border:none;background:transparent;"></iframe></div>`;
         }
       } else if (dyNote) {
-        vidEl.dataset.curSrc = "note:" + dyNote[1];
-        vidEl.innerHTML = `<div class="vs-hs-grey" style="gap:10px;">${it.cover ? `<img src="${esc(it.cover)}" alt="" referrerpolicy="no-referrer" style="max-height:70%;max-width:92%;border-radius:8px;object-fit:contain;" />` : ""}<a class="btn btn-xs btn-primary" href="${esc(u)}" target="_blank" rel="noopener">打开原图文翻看多图 ↗</a></div>`;
+        const ocrSt = u ? _dyFavBg.ocrCache.get(u) : null;
+        const ocrSig = ocrSt ? (ocrSt.loading ? "L" : ("D:" + String(ocrSt.ocr_text || "").length + ":" + String(ocrSt.caption || "").length + ":" + String(ocrSt.tags || "").length)) : "N";
+        const descDy = String(ocrSt?.caption || it.article_desc || st?.article_desc || "").trim();
+        const sig = "note:" + dyNote[1] + ":" + ocrSig + ":" + descDy.length;
+        if (vidEl.dataset.curSrc !== sig) {
+          vidEl.dataset.curSrc = sig;
+          vidEl.innerHTML = _wbBuildNoteQuadPreviewHtml(it, ocrSt, u, "抖音图文", st?.article_desc || "");
+          _wbBindNoteQuadCopy(vidEl, container.querySelector(".vs-cards-col"));
+          vidEl.querySelector("[data-note-rescan]")?.addEventListener("click", (e) => {
+            e.stopPropagation();
+            _dyFavBg.ocrCache.delete(u);
+            _wbEnsureNoteOcr(it, st?.article_desc || "", _parseViralTags(it), true, () => {
+              if (WB.page === "viral" && S.hoverUrl === u) _renderHoverStage(it);
+            });
+            _renderHoverStage(it);
+          });
+        }
+        if (u && !ocrSt) {
+          _wbEnsureNoteOcr(it, st?.article_desc || "", _parseViralTags(it), false, () => {
+            if (WB.page === "viral" && S.hoverUrl === u) _renderHoverStage(it);
+          });
+        }
       } else if (dyVid) {
         const p = playCache.get(u);
         if (p && (p.mode === "local" || p.mode === "proxy") && p.src) {
           const sig = "vid:" + p.src;
           if (vidEl.dataset.curSrc !== sig) {
             vidEl.dataset.curSrc = sig;
-            vidEl.innerHTML = `<div style="position:relative;width:100%;height:100%;background:#000;"><video class="vs-native-vid" src="${esc(p.src)}" autoplay muted playsinline controls style="width:100%;height:100%;background:#000;object-fit:contain;display:block;"></video><button type="button" class="vs-mute-toggle" style="position:absolute;top:8px;left:8px;z-index:5;cursor:pointer;padding:4px 10px;border-radius:999px;background:rgba(12,15,22,0.78);border:1px solid rgba(223,186,116,0.55);color:#F7E3B5;font-size:11.5px;font-weight:700;backdrop-filter:blur(6px);">🔇 点此开声</button></div>`;
+            vidEl.innerHTML = `<div style="position:relative;width:100%;height:100%;background:#000;"><video class="vs-native-vid" src="${esc(p.src)}" autoplay muted playsinline controls style="width:100%;height:100%;background:#000;object-fit:contain;display:block;"></video><button type="button" class="vs-mute-toggle" style="position:absolute;top:8px;left:8px;z-index:5;cursor:pointer;padding:4px 10px;border-radius:999px;background:rgba(12,15,22,0.78);border:1px solid rgba(223,186,116,0.55);color:#F7E3B5;font-size:11.5px;font-weight:700;backdrop-filter:blur(6px);">🔇 点此开声</button>${renderSpeedBarHtml("is-overlay")}</div>`;
             const vEl = vidEl.querySelector("video");
             const mBtn = vidEl.querySelector(".vs-mute-toggle");
+            bindVideoSpeedControls(vEl, vidEl.querySelector(".ms-speed-bar"));
             const syncMute = () => {
               if (!mBtn || !vEl) return;
               const isMuted = vEl.muted || vEl.volume === 0;
@@ -1502,6 +1696,35 @@ async function renderViralSearch(container) {
           vidEl.dataset.curSrc = "loading:" + dyVid[1];
           vidEl.innerHTML = `<div class="vs-hs-grey" style="gap:10px;"><div class="vs-spin"></div><div>正在读取抖音原片直链…<br/><span class="text-xs text-muted">（拿完自动静音起播，同时取回热评）</span></div></div>`;
         }
+      } else if (it.platform === "小红书视频" || (/xiaohongshu\.com\//i.test(u) && it.content_type === "视频")) {
+        const xvidSig = "xhsvid:" + _viralSeenKey(u);
+        if (vidEl.dataset.curSrc !== xvidSig) {
+          vidEl.dataset.curSrc = xvidSig;
+          vidEl.innerHTML = `<div class="vs-hs-grey" style="gap:10px;padding:16px;text-align:center;">${it.cover ? `<img src="${esc(it.cover)}" alt="" referrerpolicy="no-referrer" style="max-height:60%;max-width:92%;border-radius:8px;object-fit:contain;border:1px solid rgba(255,255,255,0.12);" />` : ""}<div style="font-size:12.5px;color:#FDE68A;font-weight:700;">🎬 小红书视频</div><div class="text-xs text-muted">受平台防盗链限制，暂不支持直接内嵌起播；点右侧按钮去原站观看，或点左卡「+ 收录进本地仓库」下载后开 1x/1.5x/2x 倍速</div><a class="btn btn-xs btn-primary" href="${esc(u)}" target="_blank" rel="noopener">原视频 ↗</a></div>`;
+        }
+      } else if (it.platform === "小红书文章" || it.platform === "小红书图文" || it.content_type === "图文" || /xiaohongshu\.com\//i.test(u)) {
+        const ocrSt = u ? _dyFavBg.ocrCache.get(u) : null;
+        const ocrSig = ocrSt ? (ocrSt.loading ? "L" : ("D:" + String(ocrSt.ocr_text || "").length + ":" + String(ocrSt.caption || "").length + ":" + String(ocrSt.tags || "").length)) : "N";
+        const descNow = String(ocrSt?.caption || st?.article_desc || it.article_desc || "").trim();
+        const artSig = "xhs:" + _viralSeenKey(u) + ":" + ocrSig + ":" + descNow.length;
+        if (vidEl.dataset.curSrc !== artSig) {
+          vidEl.dataset.curSrc = artSig;
+          vidEl.innerHTML = _wbBuildNoteQuadPreviewHtml(it, ocrSt, u, "小红书图文", st?.article_desc || "");
+          _wbBindNoteQuadCopy(vidEl, container.querySelector(".vs-cards-col"));
+          vidEl.querySelector("[data-note-rescan]")?.addEventListener("click", (e) => {
+            e.stopPropagation();
+            _dyFavBg.ocrCache.delete(u);
+            _wbEnsureNoteOcr(it, st?.article_desc || "", _parseViralTags(it), true, () => {
+              if (WB.page === "viral" && S.hoverUrl === u) _renderHoverStage(it);
+            });
+            _renderHoverStage(it);
+          });
+        }
+        if (u && !ocrSt) {
+          _wbEnsureNoteOcr(it, st?.article_desc || "", _parseViralTags(it), false, () => {
+            if (WB.page === "viral" && S.hoverUrl === u) _renderHoverStage(it);
+          });
+        }
       } else {
         vidEl.dataset.curSrc = "";
         vidEl.innerHTML = `<div class="vs-hs-grey">该平台暂不支持内嵌播放器<br/><a class="btn btn-xs btn-primary" href="${esc(it.url || "#")}" target="_blank" rel="noopener">新窗口观看 ↗</a></div>`;
@@ -1525,15 +1748,7 @@ async function renderViralSearch(container) {
       queue.forEach((u) => {
         const info = map[u];
         if (info && info.ok) {
-          cmtCache.set(u, {
-            items: info.items || [],
-            exhausted: !!info.exhausted,
-            total_comments: Number(info.total_comments || 0),
-            cached: !!info.cached,
-            skipped: !!info.skipped,
-            note: info.note || "",
-            ts: Date.now(),
-          });
+          cmtCache.set(u, _wbMergeCmtRes(info, cmtCache.get(u)));
         } else {
           cmtCache.set(u, { items: [], error: _friendlyCmtErr((info && info.error) || "暂未读到热评") });
         }
@@ -1554,6 +1769,7 @@ async function renderViralSearch(container) {
     const force = Boolean(opts.force);
     const dyQueue = [];
     const biliQueue = [];
+    const xhsQueue = [];
     for (const x of (list || [])) {
       const u = String(x?.url || "").trim();
       if (!u || cmtInflight.has(u)) continue;
@@ -1565,29 +1781,43 @@ async function renderViralSearch(container) {
         if (dyQueue.length < 20) dyQueue.push(u);
       } else if (/bilibili\.com\/video\/BV[0-9A-Za-z]{8,14}/i.test(u)) {
         if (biliQueue.length < 20) biliQueue.push(u);
+      } else if (/xiaohongshu\.com\//i.test(u)) {
+        // 小红书文章不标 skipped！点哪条就在右侧读正文 + 评论；点「刷新热评」时按顺序抓前 4 条
+        if (force && dyQueue.length + biliQueue.length < 20 && xhsQueue.length < 4) xhsQueue.push(u);
       } else {
         cmtCache.set(u, { items: [], skipped: true, note: "该平台暂不支持自动批量热评，可点「看原视频 ↗」观看", ts: Date.now() });
         _applyCardReadyDom(u);
       }
     }
+    const runXhs = async () => {
+      for (const u of xhsQueue) {
+        await ensureHoverComments(u, null, { includePlay: false });
+      }
+    };
     await Promise.all([
       biliQueue.length ? _runBatchCmtQueue(biliQueue) : Promise.resolve(),
       dyQueue.length ? _runBatchCmtQueue(dyQueue) : Promise.resolve(),
+      xhsQueue.length ? runXhs() : Promise.resolve(),
     ]);
   }
 
   function renderViralCardHtml(it, idx, scope) {
     const isRefilled = scope === "result" && S.lastRefilledUrl && (it.url || it.title) === S.lastRefilledUrl;
+    const isArticle = it.platform === "小红书文章" || it.platform === "抖音图文" || it.content_type === "图文";
     const tagArr = _parseViralTags(it);
     const bi = _vsCardBadgeInfo(it.url);
     const stateCls = bi.cls;
     const badgeTxt = bi.txt;
     return `
       <div class="card vs-card ${stateCls} ${S.hoverUrl && it.url === S.hoverUrl ? "vs-is-hovered" : ""}" data-vscard="${idx}" data-vsscope="${scope}" data-vsurl="${esc(it.url || "")}" style="padding:12px;display:flex;flex-direction:column;gap:8px;cursor:pointer;${isRefilled ? "border-color:rgba(92,196,160,0.75);box-shadow:0 0 0 2px rgba(92,196,160,0.16);" : ""}">
-        <div class="vs-media" data-vsplay="${idx}" data-vsscope="${scope}" title="点击在右侧播原片 + 读最多点赞评论" style="position:relative;cursor:pointer;">
-          <span style="position:absolute;top:6px;left:6px;z-index:4;padding:2px 7px;border-radius:6px;font-size:10.5px;font-weight:700;background:rgba(8,10,15,0.82);color:#DFBA74;border:1px solid rgba(223,186,116,0.4);">#${idx + 1}</span>
+        <div class="vs-media" data-vsplay="${idx}" data-vsscope="${scope}" title="${isArticle ? "点击在右侧看文章与热评" : "点击在右侧播原片 + 读最多点赞评论"}" style="position:relative;cursor:pointer;">
+          <span style="position:absolute;top:6px;left:6px;z-index:4;display:inline-flex;gap:4px;align-items:center;">
+            <span style="padding:2px 7px;border-radius:6px;font-size:10.5px;font-weight:700;background:rgba(8,10,15,0.82);color:#DFBA74;border:1px solid rgba(223,186,116,0.4);">#${idx + 1}</span>
+            ${isArticle ? `<span class="vs-type-badge is-article">📄 文章</span>` : ""}
+          </span>
           <span class="vs-ready-badge">${badgeTxt}</span>
-          ${isRefilled ? `<span style="position:absolute;bottom:6px;right:6px;z-index:4;padding:2px 7px;border-radius:6px;font-size:10.5px;font-weight:700;background:rgba(22,163,74,0.92);color:#fff;">${esc(S.lastRefilledLabel || "新补进")}</span>` : ""}
+          ${scope === "result" ? `<button type="button" class="vs-card-swap-btn" data-vsswap="${idx}" data-vsscope="${scope}" title="0 秒从候补池原地换成下一条（不永久屏蔽）">↻ 换一条</button>` : ""}
+          ${isRefilled ? `<span style="position:absolute;bottom:44px;right:6px;z-index:4;padding:2px 7px;border-radius:6px;font-size:10.5px;font-weight:700;background:rgba(22,163,74,0.92);color:#fff;">${esc(S.lastRefilledLabel || "新补进")}</span>` : ""}
           ${it.cover
             ? `<img src="${esc(it.cover)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none'" />`
             : `<div class="vs-media-fallback">滑到右侧预览原片</div>`}
@@ -1600,6 +1830,7 @@ async function renderViralSearch(container) {
         <div class="flex justify-between items-center text-xs text-muted" style="gap:6px;flex-wrap:wrap;">
           <span>${esc(it.platform)} · ${esc(it.author || "博主")}${it.followers_text ? ` (${esc(it.followers_text)}粉)` : ""}</span>
           ${it.duration ? `<span class="badge-pill">${esc(it.duration)}</span>` : ""}
+          ${it.published_at ? `<span class="badge-pill" title="发布时间">🕒 ${esc(String(it.published_at).slice(5, 16))}</span>` : ""}
         </div>
         <div class="flex gap-2" style="flex-wrap:wrap;font-size:11.5px;">
           <span class="badge-pill badge-amber">${esc(_vsMetricText(it))}</span>
@@ -1622,10 +1853,11 @@ async function renderViralSearch(container) {
           </div>
         ` : ""}
         <div class="flex gap-2 mt-1" style="flex-wrap:wrap;">
-          <a class="btn btn-xs" href="${esc(it.url)}" target="_blank" rel="noopener">看原视频 ↗</a>
-          <button class="btn btn-xs" data-vsaddnote="${idx}" data-vsscope="${scope}" title="把这条视频标题记进右侧「我的笔记」">+ 记笔记</button>
-          ${scope === "result" ? `<button class="btn btn-xs btn-danger" data-vsdislike="${idx}" title="永久屏蔽此视频并立即补进下一条">👎 不喜欢</button>` : ""}
-          <button class="btn btn-xs btn-primary" data-vscollect="${idx}" data-vsscope="${scope}">+ 收录进本地仓库</button>
+          <a class="btn btn-xs" href="${esc(it.url)}" target="_blank" rel="noopener">${isArticle ? "看原图文 ↗" : "看原视频 ↗"}</a>
+          <button class="btn btn-xs" data-vsaddnote="${idx}" data-vsscope="${scope}" title="把这条标题记进右侧「我的笔记」">+ 记笔记</button>
+          ${scope === "result" ? `<button class="btn btn-xs btn-danger" data-vsdislike="${idx}" title="永久屏蔽此内容并立即补进下一条">👎 不喜欢</button>` : ""}
+          <button class="btn btn-xs" data-vscopybody="${idx}" data-vsscope="${scope}" title="直接复制这条的正文内容（图文连带已识别的图片原文）">复制正文</button>
+          <button class="btn btn-xs btn-primary" data-vscollect="${idx}" data-vsscope="${scope}">${isArticle ? "+ 收录进图文大全" : "+ 收录进本地仓库"}</button>
         </div>
       </div>`;
   }
@@ -1655,9 +1887,14 @@ async function renderViralSearch(container) {
         </div>
         <div class="vp-body">
           <div class="vp-left">
-            <div class="vp-sec-head">
-              <span>🔥 最火评论 TOP 10</span>
-              <button class="btn btn-xs" id="vpRefreshCmt">↻ 刷新热评</button>
+            <div class="vp-sec-head" style="gap:6px;flex-wrap:wrap;">
+              <span id="vpCmtTitle">🔥 热评 TOP ${S.cmtLimit || 10}</span>
+              <span class="flex gap-1 items-center">
+                <span class="vs-cmt-sort-row" id="vpCmtSortRow">
+                  <button type="button" class="vs-cmt-sort-btn is-active" data-vp-sort="hot">热评</button>
+                  <button type="button" class="vs-cmt-sort-btn" data-vp-sort="latest">最新</button>
+                </span>
+              </span>
             </div>
             <div class="vp-cmt-list" id="vpCmtWrap"></div>
           </div>
@@ -1692,8 +1929,9 @@ async function renderViralSearch(container) {
 
   async function openViralPlayerModal(it) {
     if (!it) return;
+    if (it.url) _markViralSeen(it.url);
     const mask = _ensureViralPlayerDom();
-    document.getElementById("vpTitle").textContent = it.title || "爆款视频";
+    document.getElementById("vpTitle").textContent = it.title || "爆款内容";
     document.getElementById("vpMeta").textContent = `${it.platform || "抖音"} · ${it.author || "博主"} · ${_vsMetricText(it)}`;
     const orig = document.getElementById("vpOrigLink");
     if (it.url) { orig.href = it.url; orig.style.display = "inline-flex"; }
@@ -1703,47 +1941,100 @@ async function renderViralSearch(container) {
     const stage = document.getElementById("vpStage");
     mask.classList.remove("hidden");
 
+    let vpSort = S.cmtSort || "hot";
+    let vpLastPayload = null;
+    const vpTitleEl = document.getElementById("vpCmtTitle");
+    const vpSortBtns = [...mask.querySelectorAll("[data-vp-sort]")];
+    const renderVpRows = () => {
+      vpSortBtns.forEach((b) => b.classList.toggle("is-active", b.dataset.vpSort === vpSort));
+      if (!vpLastPayload) return;
+      const vpLimit = _vsSnapCmtLimit(S.cmtLimit);
+      const rows = _wbPickCmtRows(vpLastPayload, vpSort).slice(0, vpLimit);
+      const sampled = Number(vpLastPayload.sampled_count || 0);
+      const total = Number(vpLastPayload.total_comments || 0);
+      const tail = (sampled > 0 && total > sampled) ? `（采样 ${sampled}/${total}）` : "";
+      if (vpTitleEl) vpTitleEl.textContent = (vpSort === "latest" ? `🕒 最新 TOP ${rows.length}` : `🔥 热评 TOP ${rows.length}`) + tail;
+      if (!rows.length) {
+        cmtWrap.innerHTML = `<div class="vp-empty">暂未读到可见评论（可能无评论或需在 Ego Lite 登录）。</div>`;
+        return;
+      }
+      cmtWrap.innerHTML = (vpSort === "hot" ? _wbCmtTopicsHtml(vpLastPayload) : "") + rows.map((c, i) => `
+          <div class="vp-cmt-item">
+            <div class="vp-cmt-meta">
+              <span><span class="vp-cmt-rank">#${i + 1}</span>${esc(c.author || "网友")}</span>
+              ${_wbCmtMetaRight(c)}
+            </div>
+            <div>${esc(c.content)}</div>
+          </div>
+        `).join("");
+    };
     const loadComments = async (force = false) => {
       if (!it.url) {
         cmtWrap.innerHTML = `<div class="vp-empty">缺少原视频链接，无法拉取热评。</div>`;
         return;
       }
-      cmtWrap.innerHTML = `<div class="vp-empty">正在拉取最火评论 TOP 10（约 5～10 秒）…</div>`;
+      const vpLimit = _vsSnapCmtLimit(S.cmtLimit);
+      cmtWrap.innerHTML = `<div class="vp-empty">正在拉取${vpSort === "latest" ? "最新时间倒序" : "热评（赞+回复）"} TOP ${vpLimit}…</div>`;
       try {
         const res = await api("/api/viral-comments", {
           method: "POST",
-          body: JSON.stringify({ url: it.url, limit: 10, force }),
+          body: JSON.stringify({ url: it.url, limit: vpLimit, force, sort: vpSort }),
         });
         if (!res.ok) {
           cmtWrap.innerHTML = `<div class="vp-empty" style="color:#FCA5A5;">${esc(res.error || "读取热评失败")}</div>`;
           return;
         }
-        const rows = res.items || [];
-        if (!rows.length) {
-          cmtWrap.innerHTML = `<div class="vp-empty">暂未读到可见评论（可能无评论或需在 Ego Lite 登录）。</div>`;
-          return;
-        }
-        cmtWrap.innerHTML = rows.map((c, i) => `
-          <div class="vp-cmt-item">
-            <div class="vp-cmt-meta">
-              <span><span class="vp-cmt-rank">#${i + 1}</span>${esc(c.author || "网友")}</span>
-              <span class="vp-cmt-likes">👍 ${esc(c.likes_text || c.likes || 0)}</span>
-            </div>
-            <div>${esc(c.content)}</div>
-          </div>
-        `).join("");
+        vpLastPayload = _wbMergeCmtRes(res, vpLastPayload);
+        renderVpRows();
       } catch (e) {
         cmtWrap.innerHTML = `<div class="vp-empty" style="color:#FCA5A5;">读取出错：${esc(e.message || e)}</div>`;
       }
     };
+    vpSortBtns.forEach((btn) => {
+      btn.onclick = () => {
+        const next = btn.dataset.vpSort === "latest" ? "latest" : "hot";
+        vpSort = next;
+        const isBili = /bilibili\.com/i.test(it.url || "");
+        if (isBili && next === "latest" && !(vpLastPayload && vpLastPayload.native_latest)) {
+          loadComments(false);
+        } else if (vpLastPayload) {
+          renderVpRows();
+        }
+      };
+    });
 
     const loadVideo = async () => {
       if (!it.url) {
         stage.innerHTML = `<div class="vp-empty">暂无可播放的视频链接</div>`;
         return;
       }
-      // 优先直连抖音 / B站官方免下载播放器（0 下载 / 0 额度 / 秒开）
       const rawUrl = String(it.url || "");
+      const isXhsVidModal = Boolean(it.platform === "小红书视频" || (/xiaohongshu\.com\//i.test(rawUrl) && it.content_type === "视频"));
+      const isNoteItem = Boolean(!isXhsVidModal && (it.platform === "小红书文章" || it.platform === "小红书图文" || it.platform === "抖音图文" || it.content_type === "图文" || /xiaohongshu\.com\/|douyin\.com\/note\//i.test(rawUrl)));
+      if (isNoteItem) {
+        const platLabel = /xiaohongshu\.com|小红书/i.test(rawUrl + " " + (it.platform || "")) ? "小红书图文" : "抖音图文";
+        const renderModalNote = () => {
+          const ocrSt = _dyFavBg.ocrCache.get(rawUrl) || null;
+          stage.innerHTML = _wbBuildNoteQuadPreviewHtml(it, ocrSt, rawUrl, platLabel, it.article_desc || "", { large: true });
+          _wbBindNoteQuadCopy(stage);
+          stage.querySelector("[data-note-rescan]")?.addEventListener("click", (e) => {
+            e.stopPropagation();
+            _dyFavBg.ocrCache.delete(rawUrl);
+            _wbEnsureNoteOcr(it, it.article_desc || "", _parseViralTags(it), true, () => {
+              if (!mask.classList.contains("hidden")) renderModalNote();
+            });
+            renderModalNote();
+          });
+        };
+        renderModalNote();
+        if (rawUrl && !_dyFavBg.ocrCache.has(rawUrl)) {
+          _wbEnsureNoteOcr(it, it.article_desc || "", _parseViralTags(it), false, () => {
+            if (!mask.classList.contains("hidden")) renderModalNote();
+          });
+        }
+        return;
+      }
+      // 优先直连抖音 / B站官方免下载播放器（0 下载 / 0 额度 / 秒开）
       const dyMatch = rawUrl.match(/douyin\.com\/(?:video|note)\/(\d+)/i);
       if (dyMatch) {
         stage.innerHTML = `<iframe src="https://open.douyin.com/player/video?vid=${dyMatch[1]}&autoplay=1" referrerpolicy="no-referrer" allowfullscreen allow="autoplay; fullscreen; encrypted-media" style="width:100%;height:100%;border:none;background:#000;"></iframe>`;
@@ -1751,7 +2042,7 @@ async function renderViralSearch(container) {
       }
       const bvMatch = rawUrl.match(/bilibili\.com\/video\/(BV[0-9A-Za-z]+)/i);
       if (bvMatch) {
-        stage.innerHTML = `<iframe src="https://player.bilibili.com/player.html?bvid=${bvMatch[1]}&autoplay=1&high_quality=1" referrerpolicy="no-referrer" allowfullscreen allow="autoplay; fullscreen" style="width:100%;height:100%;border:none;background:#000;"></iframe>`;
+        stage.innerHTML = `<div style="position:relative;width:100%;height:100%;background:#0b0d12;">${it.cover ? `<img src="${esc(it.cover)}" alt="" referrerpolicy="no-referrer" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;opacity:0.35;pointer-events:none;" />` : ""}<div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:#E5E7EB;font-size:12.5px;pointer-events:none;"><div class="vs-spin"></div><span>B站播放器加载中（收录到本地可开 1x / 1.5x / 2x 倍速）</span></div><iframe src="https://player.bilibili.com/player.html?bvid=${bvMatch[1]}&autoplay=1&high_quality=1" loading="eager" referrerpolicy="no-referrer" allowfullscreen allow="autoplay; fullscreen" style="position:relative;z-index:2;width:100%;height:100%;border:none;background:transparent;"></iframe></div>`;
         return;
       }
       stage.innerHTML = `<div class="vp-empty">正在加载原视频…</div>`;
@@ -1761,7 +2052,8 @@ async function renderViralSearch(container) {
           body: JSON.stringify({ url: it.url }),
         });
         if (res && res.ok && (res.mode === "local" || res.mode === "proxy") && res.src) {
-          stage.innerHTML = `<video controls autoplay playsinline src="${esc(res.src)}"></video>`;
+          stage.innerHTML = `<div style="position:relative;width:100%;height:100%;background:#000;"><video controls autoplay playsinline src="${esc(res.src)}" style="width:100%;height:100%;object-fit:contain;background:#000;display:block;"></video>${renderSpeedBarHtml("is-overlay")}</div>`;
+          bindVideoSpeedControls(stage.querySelector("video"), stage.querySelector(".ms-speed-bar"));
         } else if (res && res.ok && res.mode === "iframe" && res.src) {
           stage.innerHTML = `<iframe src="${esc(res.src)}" allowfullscreen allow="autoplay; fullscreen"></iframe>`;
         } else {
@@ -1778,7 +2070,6 @@ async function renderViralSearch(container) {
       }
     };
 
-    document.getElementById("vpRefreshCmt").onclick = () => loadComments(true);
     loadComments(false);
     loadVideo();
   }
@@ -1802,6 +2093,7 @@ async function renderViralSearch(container) {
           keyword: S.kw.trim(),
           platform: S.plat,
           sort: S.sort,
+          dur_filter: (S.plat === "xiaohongshu_article" || S.plat === "douyin_article") ? "all" : (S.durFilter || "all"),
           limit: targetAdd,
           exclude_urls: excludes,
         }),
@@ -1861,32 +2153,35 @@ async function renderViralSearch(container) {
 
         <div class="card mb-3" style="padding:14px 16px;">
           <div class="flex gap-2" style="flex-wrap:wrap;align-items:center;">
-            <input class="input" id="vsKw" value="${esc(S.kw)}" placeholder="输入关键词，例如：香港保险 / AI工具 / 拳击 / 自媒体工作台" style="flex:1;min-width:220px;" />
-            <select class="select" id="vsPlat">
-              <option value="douyin" ${S.plat === "douyin" ? "selected" : ""}>抖音（看点赞）</option>
-              <option value="bilibili" ${S.plat === "bilibili" ? "selected" : ""}>B站（看播放）</option>
-              <option value="xiaohongshu" ${S.plat === "xiaohongshu" ? "selected" : ""}>小红书（看点赞）</option>
+            <input class="input" id="vsKw" value="${esc(S.kw)}" placeholder="输入关键词，例如：AI工具 / 口播脚本 / 效率工具 / 短视频运营" style="flex:1;min-width:220px;" />
+            <select class="select" id="vsPlat" title="开源免费版开放抖音/B站/小红书视频搜索；图文搜索属于完整版">
+              <option value="douyin" ${S.plat === "douyin" ? "selected" : ""}>抖音视频</option>
+              <option value="bilibili" ${S.plat === "bilibili" ? "selected" : ""}>B站视频</option>
+              <option value="xiaohongshu_video" ${S.plat === "xiaohongshu_video" ? "selected" : ""}>小红书视频</option>
+              <option value="douyin_article" disabled>🔒 抖音图文（完整版）</option>
+              <option value="xiaohongshu_article" disabled>🔒 小红书图文（完整版）</option>
             </select>
             <select class="select" id="vsSort">
               <option value="likes" ${S.sort === "likes" ? "selected" : ""}>${S.plat === "bilibili" ? "最多播放（默认）" : "最多点赞（默认）"}</option>
+              <option value="latest" ${S.sort === "latest" ? "selected" : ""}>最新时间</option>
               <option value="default" ${S.sort === "default" ? "selected" : ""}>综合排序</option>
             </select>
-            <select class="select" id="vsDur" title="按视频时长筛选，找口播素材一秒滤掉长课程">
-              <option value="all" ${S.durFilter === "all" ? "selected" : ""}>不限时长</option>
+            <select class="select" id="vsDur" title="按视频时长筛选（图文不受影响），默认 ≤ 1 分钟" style="${(S.plat === "xiaohongshu_article" || S.plat === "douyin_article") ? "display:none;" : ""}">
               <option value="le60" ${S.durFilter === "le60" ? "selected" : ""}>≤ 1 分钟</option>
+              <option value="all" ${S.durFilter === "all" ? "selected" : ""}>不限时长</option>
               <option value="60_180" ${S.durFilter === "60_180" ? "selected" : ""}>1–3 分钟</option>
               <option value="180_600" ${S.durFilter === "180_600" ? "selected" : ""}>3–10 分钟</option>
               <option value="gt600" ${S.durFilter === "gt600" ? "selected" : ""}>&gt; 10 分钟</option>
             </select>
-            <select class="select" id="vsLimit" title="开源免费版每次最多抓 5 个视频；完整版支持 5/10/15/20 档位">
-              <option value="5" selected>抓 5 个视频（开源版）</option>
-              <option value="10" disabled>抓 10 个视频（完整版）</option>
-              <option value="15" disabled>抓 15 个视频（完整版）</option>
-              <option value="20" disabled>抓 20 个视频（完整版）</option>
+            <select class="select" id="vsLimit" title="开源免费版每次最多抓 5 条；完整版支持 5/10/15/20 档位">
+              <option value="5" selected>抓 5 条（开源版）</option>
+              <option value="10" disabled>抓 10 条（完整版）</option>
+              <option value="15" disabled>抓 15 条（完整版）</option>
+              <option value="20" disabled>抓 20 条（完整版）</option>
             </select>
             <button class="btn btn-primary" id="btnVsRun" style="height:34px;padding:0 16px;font-weight:700;" ${S.loading ? "disabled" : ""}>${S.loading ? "后台搜索中…" : "🔍 开始找爆款"}</button>
           </div>
-          <div class="text-xs text-muted mt-2">提示：点击搜索后可放心切去「同步视频收藏」或其他页面，搜完自动存入「搜索记录」并保留全部结果。</div>
+          <div class="text-xs text-muted mt-2">提示：点击搜索后可放心切去「同步抖音收藏」或其他页面，搜完自动存入「搜索记录」并保留全部结果。</div>
         </div>
 
         <div class="flex gap-2 mb-3" style="align-items:center;">
@@ -1899,19 +2194,19 @@ async function renderViralSearch(container) {
         ${!isHist ? `
           <div class="flex justify-between items-center mb-2" style="flex-wrap:wrap;gap:8px;">
             <div class="flex items-center gap-2" style="flex-wrap:wrap;">
-              <span class="fw-700 text-sm">${S.items.length ? `找到 ${S.items.length} 条爆款视频` : "搜索结果"}</span>
+              <span class="fw-700 text-sm">${S.items.length ? `找到 ${S.items.length} 条爆款内容` : "搜索结果"}</span>
               ${S.items.length ? `<span class="badge-pill badge-amber" title="点不喜欢或刷新时优先从候补池 0 秒补位">候补池 ${S.pool.length} 条${S.refilling ? "（补抓中…）" : ""}</span>` : ""}
             </div>
             <div class="flex gap-2" style="flex-wrap:wrap;align-items:center;">
               <button class="btn btn-xs btn-danger" id="btnVsToggleDis" title="查看或恢复永久屏蔽的视频">已屏蔽 ${S.disliked.length} 条 ${S.showDisliked ? "▴" : "▾"}</button>
-              <select class="select" id="vsCmtLimit" style="height:26px;font-size:11.5px;padding:0 6px;" title="每条视频抓多少条热评（按真实点赞倒序）">
-                <option value="5" ${S.cmtLimit === 5 ? "selected" : ""}>热评 5 条</option>
-                <option value="10" ${S.cmtLimit === 10 ? "selected" : ""}>热评 10 条</option>
-                <option value="15" ${S.cmtLimit === 15 ? "selected" : ""}>热评 15 条</option>
-                <option value="20" ${S.cmtLimit === 20 ? "selected" : ""}>热评 20 条</option>
+              <select class="select" id="vsCmtSort" style="height:26px;font-size:11.5px;padding:0 6px;" title="热评=赞数+回复讨论度；最新=按发布时间从现在往回倒序">
+                <option value="hot" ${(S.cmtSort || "hot") === "hot" ? "selected" : ""}>评论：热评(赞+回复)</option>
+                <option value="latest" ${S.cmtSort === "latest" ? "selected" : ""}>评论：最新时间倒序</option>
               </select>
-              ${S.items.length ? `<button class="btn btn-xs" id="btnVsPrefetchCmts" title="主动重新预读本页原片状态与最火评论（浏览器刷新不会自动重复读）">↻ 刷新热评</button>` : ""}
-              ${S.items.length ? `<button class="btn btn-xs btn-primary" id="btnVsRefreshOne" title="把末尾一条换成候补池下一条（如池空自动再抓）">↻ 刷新补一条</button>` : ""}
+              <select class="select" id="vsCmtLimit" style="height:26px;font-size:11.5px;padding:0 6px;" title="每条视频展示多少条评论">
+                <option value="10" ${_vsSnapCmtLimit(S.cmtLimit) === 10 ? "selected" : ""}>热评 10 条</option>
+                <option value="20" ${_vsSnapCmtLimit(S.cmtLimit) === 20 ? "selected" : ""}>热评 20 条</option>
+              </select>
               ${S.lastSearchUrl ? `<a class="btn btn-xs" href="${esc(S.lastSearchUrl)}" target="_blank" rel="noopener">在原平台打开完整结果 ↗</a>` : ""}
             </div>
           </div>
@@ -1928,7 +2223,7 @@ async function renderViralSearch(container) {
             </div>
           ` : ""}
 
-          ${S.loading ? `<div class="empty-state">正在通过 ego lite 后台滚动加载高赞视频（目标 ${S.limit} 条），约需 6～20 秒… 你现在切去其他页面也不会中断。</div>` : ""}
+          ${S.loading ? `<div class="empty-state">正在通过 ego lite 后台加载 ${_viralPlatLabel(S.plat)} ${S.plat === "xiaohongshu_article" ? "图文文章" : (S.plat === "bilibili" ? "高播放视频" : "高赞内容")}（目标 ${S.limit} 条）… 你现在切去其他页面也不会中断。</div>` : ""}
 
           ${!S.loading && S.items.length ? (() => {
             const _parseDurSec = (d) => {
@@ -1942,6 +2237,7 @@ async function renderViralSearch(container) {
             };
             const _matchDur = (it) => {
               if (!S.durFilter || S.durFilter === "all") return true;
+              if (it?.content_type === "图文" || it?.platform === "抖音图文" || it?.platform === "小红书文章") return true;
               const sec = _parseDurSec(it.duration);
               if (sec === null) return false;
               if (S.durFilter === "le60") return sec <= 60;
@@ -1988,25 +2284,54 @@ async function renderViralSearch(container) {
               ` : ""}
               <div class="vs-split-layout">
                 <div class="vs-cards-col">
-                  ${(S.durFilter !== "all") ? `<div class="text-xs text-muted mb-2">时长筛选已开启：匹配 <b>${shownPairs.length}</b> / ${S.items.length} 条</div>` : ""}
+                  ${(S.durFilter !== "all" && S.plat !== "xiaohongshu_article" && S.plat !== "douyin_article") ? `<div class="text-xs text-muted mb-2">时长筛选已开启：匹配 <b>${shownPairs.length}</b> / ${S.items.length} 条</div>` : ""}
                   <div class="vs-cards-grid">
-                    ${shownPairs.length ? shownPairs.map(({ it, idx }) => renderViralCardHtml(it, idx, "result")).join("") : `<div class="empty-state">当前筛选条件下没有视频（换个时长范围或清空标签试试）</div>`}
+                    ${shownPairs.length ? shownPairs.map(({ it, idx }) => renderViralCardHtml(it, idx, "result")).join("") : `<div class="empty-state">当前页这批结果里没有符合该时长的内容<br/><button type="button" class="btn btn-primary btn-sm mt-2" id="btnVsRerunDur">↻ 按当前时长重新搜</button></div>`}
                   </div>
+                  ${(() => {
+                    const hideCmts = localStorage.getItem("moushi_viral_hide_cmts_v1") === "1";
+                    return `
+                    <div class="card vs-left-cmts-card ${hideCmts ? "hidden" : ""}" id="vsLeftCmtsCard">
+                      <div class="vs-left-cmts-hd">
+                        <span class="fw-700 text-xs" style="color:var(--gold);">💬 热评 / 最新（当前选中卡片）</span>
+                        <button type="button" class="btn btn-xs" id="btnVsHideCmts" title="收起热评框">✕ 收起</button>
+                      </div>
+                      <div class="vs-hs-cmts vs-left-cmts-body" id="vsHsCmts"><div class="text-xs text-muted" style="line-height:1.7;">点开上方任意卡片，这里会显示该条的最多点赞评论（支持热评 / 最新切换）。</div></div>
+                    </div>`;
+                  })()}
                 </div>
                 <aside class="vs-hover-stage" id="vsHoverStage">
                   <div class="vs-hs-head">
-                    <div style="min-width:0;">
-                      <div id="vsHsTitle" style="font-size:13px;font-weight:800;color:var(--gold);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:360px;">点开左侧任意视频</div>
-                      <div id="vsHsMeta" class="text-xs text-muted">刷新不会自动预读原片；点哪条才播哪条并读最多点赞评论</div>
+                    <div style="min-width:0;flex:1;">
+                      <div id="vsHsTitle" style="font-size:13px;font-weight:800;color:var(--gold);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">点开左侧任意视频</div>
+                      <div id="vsHsMeta" class="text-xs text-muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">刷新不会自动预读原片；点哪条才播哪条并读最多点赞评论</div>
                     </div>
                     <div class="flex items-center gap-1" style="flex-shrink:0;">
-                      <button class="btn btn-xs hidden" id="btnVsHsModal" type="button" title="放大到弹窗查看">⤢ 大窗</button>
+                      <button class="btn btn-xs" id="btnVsToggleCmts" type="button" title="显示或收起左下方的热评框">${localStorage.getItem("moushi_viral_hide_cmts_v1") === "1" ? "💬 显示热评" : "💬 收起热评"}</button>
+                      <button class="btn btn-xs btn-primary hidden" id="btnVsHsSwap" type="button" title="从候补池 0 秒原地换成下一条并立即播放（不永久屏蔽当前这条）">↻ 换一条</button>
                       <span class="badge-pill badge-green" id="vsHsBadge">待点开</span>
                     </div>
                   </div>
-                  <div class="vs-hs-body">
-                    <div class="vs-hs-cmts" id="vsHsCmts"><div class="text-xs text-muted" style="line-height:1.7;">刷新页面不会重新预读原片与热评。<br/><br/>• <b>点开左侧任意卡片</b> → 右侧播原片 + 只读该条最多点赞评论<br/>• <b>点「↻ 刷新热评」或重新搜索</b> → 才批量预读整页</div></div>
+                  <div class="vs-hs-body is-full-stage">
                     <div class="vs-hs-vid" id="vsHsVid" data-cur-src=""><div class="vs-hs-grey"><div style="font-size:26px;opacity:0.5;">▶</div><div>点开左侧卡片即在此播放<br/><span class="text-xs text-muted">（0 下载 · 0 额度 · 不自动偷跑）</span></div></div></div>
+                  </div>
+                  <div class="vs-trans-box is-empty hidden" id="vsHsTransBox">
+                    <div class="vs-trans-hd" id="vsHsTransHd">
+                      <div class="flex items-center gap-2" style="min-width:0;">
+                        <span class="vs-trans-dot"></span>
+                        <span class="fw-700 text-xs" style="color:#F5E6C8;white-space:nowrap;">逐字稿</span>
+                        <span class="vs-trans-pill" id="vsHsTransPill">待收录</span>
+                      </div>
+                      <button type="button" class="btn btn-xs hidden" id="btnVsTransCopy">复制全文</button>
+                    </div>
+                    <div class="vs-trans-body-wrap" id="vsHsTransWrap">
+                      <div class="vs-trans-preview" id="vsHsTransText"></div>
+                      <div class="vs-trans-fade" id="vsHsTransFade"></div>
+                    </div>
+                    <div class="vs-trans-foot" id="vsHsTransFoot">
+                      <span class="text-xs text-muted" id="vsHsTransHint">收录后自动生成，在此预览前 5 行</span>
+                      <button type="button" class="vs-trans-link" id="btnVsTransMore">去本地视频大全 →</button>
+                    </div>
                   </div>
                 </aside>
               </div>
@@ -2088,6 +2413,7 @@ async function renderViralSearch(container) {
             keyword: runKw,
             platform: runPlat,
             sort: runSort,
+            dur_filter: (runPlat === "xiaohongshu_article" || runPlat === "douyin_article") ? "all" : (S.durFilter || "all"),
             limit: fetchLimit,
             exclude_urls: S.disliked.map((x) => x.url).filter(Boolean),
           }),
@@ -2126,6 +2452,7 @@ async function renderViralSearch(container) {
     };
 
     document.getElementById("btnVsRun")?.addEventListener("click", runSearch);
+    document.getElementById("btnVsRerunDur")?.addEventListener("click", runSearch);
     document.getElementById("btnVsTabResult")?.addEventListener("click", () => { S.tab = "result"; draw(); });
     document.getElementById("btnVsTabHistory")?.addEventListener("click", () => { S.tab = "history"; draw(); });
     document.getElementById("btnVsClearTag")?.addEventListener("click", () => { S.activeTag = ""; draw(); });
@@ -2269,29 +2596,6 @@ async function renderViralSearch(container) {
         handleDislikeAndFill(Number(btn.dataset.vsdislike), "已永久屏蔽");
       })
     );
-    document.getElementById("btnVsRefreshOne")?.addEventListener("click", async () => {
-      if (!S.items.length) return;
-      if (S.items.length < S.limit) {
-        let nextIt = _popNextFromPool();
-        if (!nextIt && S.kw.trim()) {
-          toast("正在抓下一条补满…", "ok");
-          const added = await refillPoolInBackground(10);
-          if (added > 0) nextIt = _popNextFromPool();
-        }
-        if (nextIt) {
-          S.items.push(nextIt);
-          S.lastRefilledUrl = nextIt.url || nextIt.title || "";
-          S.lastRefilledLabel = "新补进";
-          saveViralState();
-          toast(`已补进第 ${S.items.length} 条新视频`, "ok");
-          draw();
-        } else {
-          toast("暂无更多新视频可补", "err");
-        }
-        return;
-      }
-      handleDislikeAndFill(S.items.length - 1, "已换掉末尾视频");
-    });
     document.getElementById("btnVsClearHist")?.addEventListener("click", () => {
       if (!confirm("确定清空全部历史搜索记录？（不会影响已入库的视频素材）")) return;
       S.history = [];
@@ -2372,6 +2676,8 @@ async function renderViralSearch(container) {
       if (sortSel && sortSel.options && sortSel.options[0]) {
         sortSel.options[0].textContent = S.plat === "bilibili" ? "最多播放（默认）" : "最多点赞（默认）";
       }
+      const durEl = document.getElementById("vsDur");
+      if (durEl) durEl.style.display = (S.plat === "xiaohongshu_article" || S.plat === "douyin_article") ? "none" : "";
     });
     document.getElementById("vsSort")?.addEventListener("change", (e) => { S.sort = e.target.value; });
     document.getElementById("vsDur")?.addEventListener("change", (e) => { S.durFilter = e.target.value; draw(); });
@@ -2379,8 +2685,8 @@ async function renderViralSearch(container) {
       S.limit = _vsSnapCount(e.target.value, 5);
       saveViralState();
     });
-    document.getElementById("vsCmtLimit")?.addEventListener("change", (e) => {
-      S.cmtLimit = _vsSnapCount(e.target.value, 5);
+    document.getElementById("vsCmtSort")?.addEventListener("change", (e) => {
+      S.cmtSort = e.target.value === "latest" ? "latest" : "hot";
       saveViralState();
       container.querySelectorAll("[data-vscard]").forEach((c) => {
         const u = c.dataset.vsurl;
@@ -2391,7 +2697,29 @@ async function renderViralSearch(container) {
         const hit = S.items.find((x) => x.url === S.hoverUrl);
         if (hit) _renderHoverStage(hit, { stageCmtOnly: true });
       }
-      toast(`已设为每条抓 ${S.cmtLimit} 条热评（点「↻ 刷新热评」或点开卡片生效）`, "ok");
+      toast(S.cmtSort === "latest" ? "已切换为「最新时间倒序」（抖音瞬切，B站新点开自动抓官方最新）" : "已切换为「热评（赞+回复讨论度 + 重复提及）」", "ok");
+    });
+    document.getElementById("vsCmtLimit")?.addEventListener("change", (e) => {
+      S.cmtLimit = _vsSnapCmtLimit(e.target.value);
+      saveViralState();
+      container.querySelectorAll("[data-vscard]").forEach((c) => {
+        const u = c.dataset.vsurl;
+        const pop = c.querySelector(".vs-cmt-pop");
+        if (pop && u) pop.innerHTML = renderCmtPopHtml(u);
+      });
+      if (S.hoverUrl) {
+        const hit = S.items.find((x) => x.url === S.hoverUrl);
+        if (hit) {
+          const cached = cmtCache.get(S.hoverUrl);
+          if (cached && (cached.items || []).length < S.cmtLimit && !cached.exhausted && !cached.loading) {
+            cmtCache.delete(S.hoverUrl);
+            ensureHoverComments(S.hoverUrl, null, { includePlay: false });
+          } else {
+            _renderHoverStage(hit, { stageCmtOnly: true });
+          }
+        }
+      }
+      toast(`已切换为每条展示 ${S.cmtLimit} 条热评`, "ok");
     });
     const getScopedList = (scope) => {
       if (scope === "hist") {
@@ -2400,16 +2728,127 @@ async function renderViralSearch(container) {
       }
       return S.items;
     };
-    document.getElementById("btnVsPrefetchCmts")?.addEventListener("click", () => {
-      const visibleItems = Array.isArray(S._lastShownItems) ? S._lastShownItems : S.items;
-      if (!visibleItems.length) return;
-      toast(`开始批量预读本页 ${visibleItems.length} 条（每条最多 ${S.cmtLimit} 条热评）…`, "ok");
-      prefetchBatchComments(visibleItems, { force: true });
+    const _vsPlatCn = (val) => {
+      const m = { douyin: "抖音视频", bilibili: "B站视频", xiaohongshu_video: "小红书视频", douyin_article: "抖音图文", xiaohongshu_article: "小红书图文" };
+      return m[val] || val || "全部平台";
+    };
+    const _vsItemBodyText = (it) => {
+      const u = String(it?.url || "").trim();
+      const isXhsVid = Boolean(it?.platform === "小红书视频" || (/xiaohongshu\.com\//i.test(u) && it?.content_type === "视频"));
+      const isArt = Boolean(!isXhsVid && (it?.platform === "小红书文章" || it?.platform === "小红书图文" || it?.platform === "抖音图文" || it?.content_type === "图文" || /douyin\.com\/note\//i.test(u)));
+      const ocrSt = u ? _dyFavBg.ocrCache.get(u) : null;
+      const cmtSt = u ? cmtCache.get(u) : null;
+      const tags = _parseViralTags(it).map((t) => "#" + t).join(" ") || (ocrSt && ocrSt.tags ? String(ocrSt.tags).trim() : "");
+      const bodyTxt = String((ocrSt && ocrSt.caption) || it?.article_desc || (cmtSt && cmtSt.article_desc) || "").trim();
+      const ocrTxt = isArt && ocrSt && ocrSt.ocr_text ? String(ocrSt.ocr_text).trim() : "";
+      return { u, isArt, tags, bodyTxt, ocrTxt };
+    };
+    container.querySelectorAll("[data-vscopybody]").forEach((btn) =>
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const list = getScopedList(btn.dataset.vsscope || "result");
+        const it = list[Number(btn.dataset.vscopybody)];
+        if (!it) return;
+        const { u, isArt, tags, bodyTxt, ocrTxt } = _vsItemBodyText(it);
+        const lines = [];
+        if (it.title) lines.push(it.title);
+        if (ocrTxt) lines.push(`【图片原文】\n${ocrTxt}`);
+        if (bodyTxt && bodyTxt !== it.title) lines.push(`【正文】\n${bodyTxt}`);
+        if (tags) lines.push(tags);
+        if (u) lines.push(u);
+        const outTxt = lines.join("\n\n").trim();
+        if (!outTxt) return toast("这条暂时没有可复制的正文", "warn");
+        try {
+          if (typeof copyText === "function") copyText(outTxt);
+          else await navigator.clipboard.writeText(outTxt);
+        } catch (_) {}
+        const old = btn.textContent;
+        btn.textContent = "✓ 已复制";
+        setTimeout(() => { btn.textContent = old; }, 1200);
+        toast(isArt && !ocrTxt ? "✓ 已复制当前正文（点开右侧识图后重拷会连带图片原文）" : "✓ 已复制这条正文", "ok");
+      })
+    );
+    const _setVsCmtsHidden = (hidden, scrollToShow = false) => {
+      try { localStorage.setItem("moushi_viral_hide_cmts_v1", hidden ? "1" : "0"); } catch (_) {}
+      const card = document.getElementById("vsLeftCmtsCard");
+      const tog = document.getElementById("btnVsToggleCmts");
+      if (card) card.classList.toggle("hidden", hidden);
+      if (tog) tog.textContent = hidden ? "💬 显示热评" : "💬 收起热评";
+      if (!hidden && scrollToShow && card) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    };
+    document.getElementById("btnVsHideCmts")?.addEventListener("click", () => _setVsCmtsHidden(true));
+    document.getElementById("btnVsToggleCmts")?.addEventListener("click", () => {
+      const card = document.getElementById("vsLeftCmtsCard");
+      const nextHidden = Boolean(card && !card.classList.contains("hidden"));
+      _setVsCmtsHidden(nextHidden, !nextHidden);
     });
-    document.getElementById("btnVsHsModal")?.addEventListener("click", () => {
-      const hit = S.items.find((x) => x.url === S.hoverUrl);
-      if (hit) openViralPlayerModal(hit);
+    const _swapIndexInPlace = async (curIdx, triggerBtn = null) => {
+      if (curIdx < 0 || curIdx >= S.items.length) return;
+      const wasActive = Boolean(S.hoverUrl && S.items[curIdx]?.url === S.hoverUrl);
+      if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.textContent = "切换中…"; }
+      const _pickBuffered = () => {
+        if (!S.pool.length) return null;
+        if (S.durFilter && S.durFilter !== "all" && S.plat !== "xiaohongshu_article" && S.plat !== "douyin_article") {
+          const toSec = (d) => {
+            const s = String(d || "").trim();
+            if (!s) return null;
+            const ps = s.split(":").map(Number);
+            if (ps.some((n) => !Number.isFinite(n))) return null;
+            return ps.length === 3 ? ps[0] * 3600 + ps[1] * 60 + ps[2] : (ps.length === 2 ? ps[0] * 60 + ps[1] : ps[0]);
+          };
+          const okIdx = S.pool.findIndex((cand) => {
+            if (cand?.content_type === "图文" || cand?.platform === "抖音图文" || cand?.platform === "小红书文章") return true;
+            const sec = toSec(cand?.duration);
+            if (sec === null) return false;
+            if (S.durFilter === "le60") return sec <= 60;
+            if (S.durFilter === "60_180") return sec > 60 && sec <= 180;
+            if (S.durFilter === "180_600") return sec > 180 && sec <= 600;
+            if (S.durFilter === "gt600") return sec > 600;
+            return true;
+          });
+          if (okIdx >= 0) {
+            const [picked] = S.pool.splice(okIdx, 1);
+            return picked;
+          }
+        }
+        return _popNextFromPool();
+      };
+      let nextIt = _pickBuffered();
+      if (!nextIt && S.kw.trim()) {
+        toast("候补池已空，正在补抓下一条…", "ok");
+        const added = await refillPoolInBackground(10);
+        if (added > 0) nextIt = _pickBuffered();
+      }
+      if (!nextIt) {
+        if (triggerBtn) { triggerBtn.disabled = false; triggerBtn.textContent = "↻ 换一条"; }
+        toast("暂无更多缓冲内容可换（可换个关键词或放宽时长筛选）", "err");
+        return;
+      }
+      S.items[curIdx] = nextIt;
+      S.lastRefilledUrl = nextIt.url || nextIt.title || "";
+      S.lastRefilledLabel = "刚换入";
+      if (wasActive) S.hoverUrl = nextIt.url || "";
+      saveViralState();
+      if (WB.page === "viral") {
+        draw();
+        if (wasActive && nextIt.url) {
+          ensureHoverComments(nextIt.url, null, { includePlay: true });
+        }
+      }
+      toast(`已立即换成下一条：${String(nextIt.title || "").slice(0, 18)}`, "ok");
+      if (S.pool.length <= 2 && S.kw.trim()) refillPoolInBackground(10);
+    };
+    document.getElementById("btnVsHsSwap")?.addEventListener("click", () => {
+      if (!S.items.length || !S.hoverUrl) return;
+      const curIdx = S.items.findIndex((x) => x.url === S.hoverUrl);
+      _swapIndexInPlace(curIdx, document.getElementById("btnVsHsSwap"));
     });
+    container.querySelectorAll("[data-vsswap]").forEach((btn) =>
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        _swapIndexInPlace(Number(btn.dataset.vsswap), btn);
+      })
+    );
     container.querySelectorAll("[data-vsplay]").forEach((el) =>
       el.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -2457,11 +2896,11 @@ async function renderViralSearch(container) {
         const metaEl = document.getElementById("vsHsMeta");
         const badgeEl = document.getElementById("vsHsBadge");
         const vidEl = document.getElementById("vsHsVid");
-        const modalBtn = document.getElementById("btnVsHsModal");
+        const swapBtn = document.getElementById("btnVsHsSwap");
         if (titleEl) titleEl.textContent = "当前筛选无匹配视频";
         if (metaEl) metaEl.textContent = "请放宽时长范围或清空标签筛选";
         if (badgeEl) badgeEl.textContent = "无结果";
-        if (modalBtn) modalBtn.classList.add("hidden");
+        if (swapBtn) swapBtn.classList.add("hidden");
         if (vidEl) { vidEl.dataset.curSrc = ""; vidEl.innerHTML = `<div class="vs-hs-grey">暂无可预览视频</div>`; }
       }
     }
@@ -2470,9 +2909,67 @@ async function renderViralSearch(container) {
         const list = getScopedList(btn.dataset.vsscope);
         const it = list[Number(btn.dataset.vscollect)];
         if (!it || !it.url) return;
+        const isArticle = it.platform === "小红书文章" || it.platform === "抖音图文" || it.content_type === "图文";
         btn.disabled = true;
         btn.textContent = "提交中…";
         try {
+          if (isArticle) {
+            const normPlat = /xiaohongshu\.com|小红书/i.test(String(it.platform || "") + " " + String(it.url || "")) ? "小红书" : "抖音";
+            let bodyText = String(it.article_desc || cmtCache.get(it.url)?.article_desc || "").trim();
+            if (!bodyText && /xiaohongshu\.com/i.test(it.url)) {
+              btn.textContent = "拉取正文…";
+              try {
+                const cr = await api("/api/viral-comments", {
+                  method: "POST",
+                  body: JSON.stringify({ url: it.url, limit: 5, sort: "hot" }),
+                });
+                if (cr && cr.ok) {
+                  cmtCache.set(it.url, _wbMergeCmtRes(cr, cmtCache.get(it.url)));
+                  bodyText = String(cr.article_desc || "").trim();
+                }
+              } catch (_) {}
+            }
+            if (!bodyText) bodyText = String(it.title || "图文笔记").trim();
+            const ocrCached = _dyFavBg.ocrCache.get(it.url);
+            const ocrReady = Boolean(ocrCached && !ocrCached.loading && ocrCached.ok);
+            const capVal = String((ocrReady ? ocrCached.caption : "") || it.article_desc || cmtCache.get(it.url)?.article_desc || "").trim();
+            const coversList = (ocrReady && Array.isArray(ocrCached.image_urls) && ocrCached.image_urls.length)
+              ? ocrCached.image_urls
+              : (Array.isArray(it.images) && it.images.length ? it.images : (it.cover ? [it.cover] : []));
+            const respArt = await api("/api/materials/collect", {
+              method: "POST",
+              body: JSON.stringify({
+                mode: "text",
+                content_type: "图文",
+                title: (ocrReady && ocrCached.title) || it.title,
+                platform: normPlat,
+                creator_name: it.author || it.creator_name || "",
+                source_url: it.url,
+                text: (ocrReady && ocrCached.text) || bodyText,
+                caption: capVal,
+                ocr_text: ocrReady ? (ocrCached.ocr_text || "") : "",
+                ocr_slides: ocrReady && Array.isArray(ocrCached.ocr_slides) ? ocrCached.ocr_slides : [],
+                ocr_done: ocrReady,
+                covers: coversList,
+                auto_ocr: !ocrReady,
+                likes: it.likes ?? null,
+                comments_count: it.comments_count ?? it.comments ?? null,
+                collects: it.collects ?? null,
+                shares: it.shares ?? null,
+                views: it.views ?? null,
+                tags: (ocrReady && ocrCached.tags) || _parseViralTags(it).map((t) => "#" + t).join(" "),
+              }),
+            });
+            if (!respArt || !respArt.ok) throw new Error((respArt && respArt.error) || "收录失败");
+            if (WB.openGroups) WB.openGroups.materials = true;
+            if (typeof refreshSummary === "function") await refreshSummary();
+            btn.textContent = "✓ 已收进图文大全";
+            btn.style.background = "#15803D";
+            btn.style.borderColor = "#22C55E";
+            btn.style.color = "#FFFFFF";
+            toast(`✓ 已收录进「图文大全」（${normPlat}）：${it.title.slice(0, 18)}`, "ok");
+            return;
+          }
           const resp = await api("/api/materials/collect", {
             method: "POST",
             body: JSON.stringify({
@@ -3707,8 +4204,10 @@ async function renderDyFavorites(container) {
 
   async function draw() {
     const res = await api("/api/douyin/favorites");
-    const items = res.items || [];
+    const rawItems = res.items || [];
+    const items = rawItems.filter((x) => _favKind(x) === "视频");
     curItems = items;
+    const lockedImageCnt = Number(res.locked_image_count || 0) + (rawItems.length - items.length);
     const syncedAt = res.synced_at ? res.synced_at.slice(5, 16) : "尚未同步";
     const freq = new Map();
     for (const it of items) {
@@ -3716,14 +4215,12 @@ async function renderDyFavorites(container) {
     }
     const hotTags = [...freq.entries()].sort((a, b) => b[1] - a[1]);
     if (activeTag && !freq.has(activeTag)) activeTag = "";
-    const videoCnt = items.filter((x) => _favKind(x) === "视频").length;
-    const imageCnt = items.filter((x) => _favKind(x) === "图文").length;
-    const tf = _dyFavBg.typeFilter || "all";
+    const videoCnt = items.length;
+    const tf = (_dyFavBg.typeFilter === "image") ? "all" : (_dyFavBg.typeFilter || "all");
     const shownPairs = items
       .map((it, idx) => ({ it, idx }))
       .filter(({ it }) => {
         if (tf === "video" && _favKind(it) !== "视频") return false;
-        if (tf === "image" && _favKind(it) !== "图文") return false;
         if (activeTag && !favTags(it).includes(activeTag)) return false;
         return true;
       });
@@ -3739,17 +4236,16 @@ async function renderDyFavorites(container) {
             <div class="page-sub">直连你本机已登录的 ego lite 抖音账号，看到你最新收藏的视频与爆款标签，一键下载无水印原片并转逐字稿进「本地全部视频」。</div>
           </div>
           <div class="flex gap-2" style="flex-wrap:wrap;">
-            ${items.length ? `<button class="btn btn-sm" id="btnFavPrefetchCmts" title="主动重新批量预读当前分类的热评（刷新页面不会自动重新读）">↻ 刷新热评</button>` : ""}
             <button class="btn btn-sm" onclick="navigate('archive')">去本地全部视频 →</button>
             <button class="btn btn-primary btn-sm" id="btnSyncDyFav" ${syncing ? "disabled" : ""}>${syncing ? "↻ 正在同步收藏…" : "↻ 同步最新收藏"}</button>
           </div>
         </div>
 
-        ${items.length ? `
+        ${(items.length || lockedImageCnt) ? `
           <div class="flex gap-2 mb-3" style="flex-wrap:wrap;align-items:center;">
-            <button class="btn btn-sm ${tf === "all" ? "btn-primary" : ""}" data-favtype="all">全部 <span class="badge-pill" style="margin-left:4px;${tf === "all" ? "background:rgba(20,17,11,0.18);color:#14110B;border-color:rgba(20,17,11,0.28);" : ""}">${items.length}</span></button>
+            <button class="btn btn-sm ${tf === "all" ? "btn-primary" : ""}" data-favtype="all">全部（视频） <span class="badge-pill" style="margin-left:4px;${tf === "all" ? "background:rgba(20,17,11,0.18);color:#14110B;border-color:rgba(20,17,11,0.28);" : ""}">${videoCnt}</span></button>
             <button class="btn btn-sm ${tf === "video" ? "btn-primary" : ""}" data-favtype="video">🎬 视频 <span class="badge-pill" style="margin-left:4px;${tf === "video" ? "background:rgba(20,17,11,0.18);color:#14110B;border-color:rgba(20,17,11,0.28);" : ""}">${videoCnt}</span></button>
-            <button class="btn btn-sm ${tf === "image" ? "btn-primary" : ""}" data-favtype="image">🖼 图文 <span class="badge-pill" style="margin-left:4px;${tf === "image" ? "background:rgba(20,17,11,0.18);color:#14110B;border-color:rgba(20,17,11,0.28);" : ""}">${imageCnt}</span></button>
+            <button class="btn btn-sm" id="btnFavLockImage" type="button" style="opacity:0.62;border-style:dashed;color:#B7BDC6;" title="抖音 / 小红书图文属于完整版功能">🔒 图文（完整版）${lockedImageCnt ? ` <span class="badge-pill" style="margin-left:4px;">${lockedImageCnt}</span>` : ""}</button>
           </div>
         ` : ""}
 
@@ -3841,7 +4337,7 @@ async function renderDyFavorites(container) {
                 <span class="badge-pill badge-green" id="favHsBadge">待点开</span>
               </div>
               <div class="vs-hs-body">
-                <div class="vs-hs-cmts" id="favHsCmts"><div class="text-xs text-muted" style="line-height:1.7;">刷新页面不会重新预读原片与热评。<br/><br/>• <b>点开左侧任意卡片</b> → 右侧看原片/图文 + 读该条最多点赞评论<br/>• <b>点「↻ 刷新热评」或「↻ 同步最新收藏」</b> → 才批量预读</div></div>
+                <div class="vs-hs-cmts" id="favHsCmts"><div class="text-xs text-muted" style="line-height:1.7;">刷新页面不会重新预读原片与热评。<br/><br/>• <b>点开左侧任意卡片</b> → 右侧看原片/图文 + 读该条最多点赞评论<br/>• <b>点「↻ 同步最新收藏」</b> → 同步后自动预读</div></div>
                 <div class="vs-hs-vid" id="favHsVid" data-cur-src=""><div class="vs-hs-grey"><div style="font-size:26px;opacity:0.5;">▶</div><div>点开左侧收藏卡片即在此预览<br/><span class="text-xs text-muted">（0 下载 · 0 额度 · 不自动偷跑）</span></div></div></div>
               </div>
             </aside>
@@ -3851,11 +4347,8 @@ async function renderDyFavorites(container) {
     `;
 
     document.getElementById("btnSyncDyFav")?.addEventListener("click", doSync);
-    document.getElementById("btnFavPrefetchCmts")?.addEventListener("click", () => {
-      const visibleFavs = shownPairs.map((p) => p.it);
-      if (!visibleFavs.length) return;
-      toast(`开始批量预读本页 ${visibleFavs.length} 条收藏热评…`, "ok");
-      prefetchFavComments(visibleFavs, { force: true });
+    document.getElementById("btnFavLockImage")?.addEventListener("click", () => {
+      if (typeof window.showOssLockedModal === "function") window.showOssLockedModal("抖音 / 小红书图文", "pro");
     });
     container.querySelectorAll("[data-favtype]").forEach((btn) =>
       btn.addEventListener("click", () => {

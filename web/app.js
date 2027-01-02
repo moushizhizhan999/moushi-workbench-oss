@@ -705,7 +705,7 @@ function parseUrlHash() {
   const raw = location.hash.replace(/^#/, "");
   if (!raw) return null;
   const [page, qs] = raw.split("?");
-  const validPages = new Set(["home", "more", "imitate", "style-dna", "intelligence", "creators", "archive", "shot-repo", "cut", "creation", "viral", "live-news", "dy-favorites", "schedule", "reviews", "notes", "editor", "vault-home", "skills-home"]);
+  const validPages = new Set(["home", "more", "imitate", "style-dna", "intelligence", "trends", "creators", "archive", "shot-repo", "cut", "creation", "viral", "live-news", "dy-favorites", "schedule", "reviews", "notes", "editor", "vault-home", "skills-home"]);
   if (!validPages.has(page)) return null;
   const params = new URLSearchParams(qs || "");
   return {
@@ -1637,3 +1637,60 @@ document.addEventListener("DOMContentLoaded", async () => {
   setTimeout(maybeShowOssWelcomeModal, 260);
   setInterval(pollFooterStatus, 4000);
 });
+
+/* ==================== 全局视频播放倍速控制（1x / 1.5x / 2x） ==================== */
+const MS_VIDEO_SPEED_KEY = "moushi_video_speed_v1";
+const MS_VIDEO_SPEED_OPTIONS = [1, 1.5, 2];
+function getPreferredVideoSpeed() {
+  try {
+    const v = Number(localStorage.getItem(MS_VIDEO_SPEED_KEY));
+    return MS_VIDEO_SPEED_OPTIONS.includes(v) ? v : 1;
+  } catch (_) {
+    return 1;
+  }
+}
+function setPreferredVideoSpeed(rate) {
+  const n = Number(rate);
+  const r = MS_VIDEO_SPEED_OPTIONS.includes(n) ? n : 1;
+  try {
+    localStorage.setItem(MS_VIDEO_SPEED_KEY, String(r));
+  } catch (_) {}
+  return r;
+}
+function renderSpeedBarHtml(extraCls = "") {
+  const cur = getPreferredVideoSpeed();
+  return `<div class="ms-speed-bar ${extraCls}" role="group" aria-label="播放倍速">` +
+    MS_VIDEO_SPEED_OPTIONS.map((r) => `<button type="button" class="ms-speed-btn${r === cur ? " is-active" : ""}" data-ms-speed="${r}">${r}x</button>`).join("") +
+    `</div>`;
+}
+function bindVideoSpeedControls(videoEl, barEl) {
+  if (!videoEl || !barEl) return;
+  const syncBtns = (rate) => {
+    barEl.querySelectorAll("[data-ms-speed]").forEach((btn) => {
+      btn.classList.toggle("is-active", Number(btn.dataset.msSpeed) === rate);
+    });
+  };
+  const applyRate = (rate) => {
+    const r = MS_VIDEO_SPEED_OPTIONS.includes(Number(rate)) ? Number(rate) : 1;
+    try { videoEl.playbackRate = r; } catch (_) {}
+    syncBtns(r);
+  };
+  applyRate(getPreferredVideoSpeed());
+  videoEl.addEventListener("loadedmetadata", () => applyRate(getPreferredVideoSpeed()));
+  videoEl.addEventListener("play", () => applyRate(getPreferredVideoSpeed()));
+  barEl.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-ms-speed]");
+    if (!btn) return;
+    e.stopPropagation();
+    const r = setPreferredVideoSpeed(btn.dataset.msSpeed);
+    applyRate(r);
+    document.querySelectorAll(".ms-speed-bar [data-ms-speed]").forEach((el) => {
+      el.classList.toggle("is-active", Number(el.dataset.msSpeed) === r);
+    });
+    document.querySelectorAll("video").forEach((v) => {
+      if (v !== videoEl) {
+        try { v.playbackRate = r; } catch (_) {}
+      }
+    });
+  });
+}

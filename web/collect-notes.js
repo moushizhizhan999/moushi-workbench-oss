@@ -10,8 +10,9 @@
     showLib: false,
     open: false,
     wide: false,
-    width: 360,
-    height: 540,
+    width: 420,
+    height: 620,
+    fontSize: 16,
   };
 
   let saveTimer = null;
@@ -28,8 +29,9 @@
       const raw = localStorage.getItem(LS_KEY) || localStorage.getItem("moushi_collect_notes_ui_v1");
       if (raw) {
         const p = JSON.parse(raw);
-        if (typeof p.width === "number" && p.width >= 280 && p.width <= 760) st.width = p.width;
+        if (typeof p.width === "number" && p.width >= 280 && p.width <= 980) st.width = p.width;
         if (typeof p.height === "number" && p.height >= 380 && p.height <= 980) st.height = p.height;
+        if (typeof p.fontSize === "number" && p.fontSize >= 13 && p.fontSize <= 28) st.fontSize = p.fontSize;
         if (typeof p.notes === "string" && !st.notes) st.notes = p.notes;
         if (typeof p.tagsText === "string" && !st.tagsText) st.tagsText = p.tagsText;
         if (typeof p.title === "string" && !st.title) st.title = p.title;
@@ -43,6 +45,7 @@
       localStorage.setItem(LS_KEY, JSON.stringify({
         width: st.width,
         height: st.height,
+        fontSize: st.fontSize,
         title: st.title,
         notes: st.notes,
         tagsText: st.tagsText,
@@ -201,6 +204,158 @@
     }
   }
 
+  async function exportToSelfTopic(src = null) {
+    if (typeof window.showOssLockedModal === "function") {
+      window.showOssLockedModal("选题（待整理→待拍摄）", "pro");
+      return;
+    }
+    const rawTitle = String((src ? src.title : st.title) || "").trim();
+    const rawNotes = String((src ? src.notes : st.notes) || "").trim();
+    const rawTags = String((src ? src.tags_text : st.tagsText) || "").trim();
+    if (!rawTitle && !rawNotes && !rawTags) {
+      notify("请先写点笔记标题或内容再导出", "err");
+      return;
+    }
+    const firstLine = rawNotes.split(/\n+/).map((l) => l.replace(/^[-•*]\s*/, "").trim()).find(Boolean) || "我的笔记自建选题";
+    const finalTitle = (rawTitle || firstLine).slice(0, 48);
+    const bodyParts = [];
+    if (rawNotes) bodyParts.push(rawNotes);
+    if (rawTags) bodyParts.push(rawTags);
+    const contentText = bodyParts.join("\n\n").trim();
+    try {
+      const r = await fetch("/api/topics", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: finalTitle,
+          topic_type: "self",
+          status: "pending_sort",
+          content_text: contentText,
+          summary: "来源：我的笔记",
+        }),
+      }).then((x) => x.json());
+      if (r && r.ok) {
+        if (typeof window.refreshSummary === "function") await window.refreshSummary();
+        const el = document.getElementById("cnSaveStatus");
+        if (el) el.textContent = "已导到自建选题 ✓";
+        notify(`✓ 已导出为自建选题（待整理）：「${finalTitle}」`);
+      } else {
+        notify((r && r.error) || "导出失败", "err");
+      }
+    } catch (e) {
+      notify("导出失败：" + (e.message || e), "err");
+    }
+  }
+
+  let recState = { recording: false, busy: false, mr: null, stream: null, chunks: [], sec: 0, timer: null, mime: "" };
+
+  function syncRecBtnUi() {
+    const btn = document.getElementById("cnBtnRec");
+    if (!btn) return;
+    if (recState.busy) {
+      btn.disabled = true;
+      btn.classList.remove("is-recording");
+      btn.textContent = "⏳ 识别中…";
+    } else if (recState.recording) {
+      btn.disabled = false;
+      btn.classList.add("is-recording");
+      const mm = String(Math.floor(recState.sec / 60)).padStart(2, "0");
+      const ss = String(recState.sec % 60).padStart(2, "0");
+      btn.textContent = `⏹ ${mm}:${ss} 停止识字`;
+    } else {
+      btn.disabled = false;
+      btn.classList.remove("is-recording");
+      btn.textContent = "🎙 录音";
+    }
+  }
+
+  function stopRecStream() {
+    clearInterval(recState.timer);
+    recState.timer = null;
+    try { recState.stream?.getTracks?.().forEach((t) => t.stop()); } catch (_) {}
+    recState.stream = null;
+    recState.mr = null;
+  }
+
+  async function toggleVoiceRecord() {
+    if (recState.busy) return;
+    if (recState.recording && recState.mr) {
+      recState.recording = false;
+      recState.busy = true;
+      syncRecBtnUi();
+      try { recState.mr.stop(); } catch (_) {
+        stopRecStream();
+        recState.busy = false;
+        syncRecBtnUi();
+      }
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+      notify("当前浏览器不支持录音，请用 ego lite / Chrome 打开", "err");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const pickMime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"].find((m) => {
+        try { return MediaRecorder.isTypeSupported(m); } catch (_) { return false; }
+      }) || "";
+      const mr = pickMime ? new MediaRecorder(stream, { mimeType: pickMime }) : new MediaRecorder(stream);
+      recState = { recording: true, busy: false, mr, stream, chunks: [], sec: 0, timer: null, mime: pickMime || mr.mimeType || "audio/webm" };
+      mr.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) recState.chunks.push(ev.data); };
+      mr.onstop = async () => {
+        const mime = recState.mime || "audio/webm";
+        const blob = new Blob(recState.chunks, { type: mime });
+        stopRecStream();
+        if (blob.size < 512) {
+          recState.busy = false;
+          syncRecBtnUi();
+          notify("录音时间太短，请重录一次", "err");
+          return;
+        }
+        try {
+          const b64 = await new Promise((resolve, reject) => {
+            const fr = new FileReader();
+            fr.onload = () => resolve(String(fr.result || ""));
+            fr.onerror = () => reject(new Error("读取录音失败"));
+            fr.readAsDataURL(blob);
+          });
+          const statusEl = document.getElementById("cnSaveStatus");
+          if (statusEl) statusEl.textContent = "本机离线识字中…";
+          const r = await fetch("/api/audio-transcribe", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ audio_base64: b64, mime }),
+          }).then((x) => x.json());
+          if (r && r.ok && r.text) {
+            const cleanTxt = String(r.text).trim();
+            st.notes = st.notes.trim() ? `${st.notes.trim()}\n${cleanTxt}` : cleanTxt;
+            render();
+            scheduleDraftSave(document.getElementById("cnSaveStatus"));
+            notify(`✓ 已识别录音文字（${cleanTxt.length} 字）并填入正文`);
+          } else {
+            notify((r && r.error) || "未识别到清晰文字", "err");
+            if (statusEl) statusEl.textContent = "识别未成功";
+          }
+        } catch (e) {
+          notify("识别出错：" + (e.message || e), "err");
+        } finally {
+          recState.busy = false;
+          syncRecBtnUi();
+        }
+      };
+      mr.start(250);
+      recState.timer = setInterval(() => { recState.sec += 1; syncRecBtnUi(); }, 1000);
+      syncRecBtnUi();
+      notify("🎙 正在录音，说完再点一次按钮停止并自动识字");
+    } catch (e) {
+      stopRecStream();
+      recState.recording = false;
+      recState.busy = false;
+      syncRecBtnUi();
+      notify("未获取到麦克风权限，请在浏览器地址栏允许后再试", "err");
+    }
+  }
+
   function addTag(raw) {
     const clean = String(raw || "").replace(/^#+/, "").trim();
     if (!clean) return false;
@@ -273,10 +428,12 @@
         <div class="cn-head">
           <div style="min-width:0;">
             <div class="cn-title">📝 我的笔记</div>
-            <span class="cn-shared-badge">全网找爆款 · 同步抖音收藏 共用（全站可开）</span>
+            <span class="cn-shared-badge">全站共用</span>
           </div>
           <div class="cn-head-btns">
-            <button class="btn btn-xs" id="cnBtnWide" title="一键放大 / 还原">⤢ 放大</button>
+            <button class="btn btn-xs" id="cnBtnFontDec" type="button" title="缩小笔记字号">A−</button>
+            <button class="btn btn-xs" id="cnBtnFontInc" type="button" title="放大笔记字号">A+</button>
+            <button class="btn btn-xs" id="cnBtnWide" title="一键放大到宽屏 / 还原">⤢ 放大</button>
             <button class="btn btn-xs" id="cnBtnMini" title="缩小成侧边竖条">− 缩小</button>
           </div>
         </div>
@@ -284,6 +441,7 @@
         <div class="cn-lib-bar">
           <input class="cn-title-input" id="cnTitleInput" placeholder="笔记标题（留空自动命名）…" />
           <button class="btn btn-xs btn-primary" id="cnBtnSave" title="保存到本机「我的笔记」库">💾 保存</button>
+          <button class="btn btn-xs" id="cnBtnExportTopic" style="opacity:0.65;border-style:dashed;color:#B7BDC6;" title="完整版功能：导出到选题库（自建选题 · 待整理）">🔒 导自建选题</button>
           <button class="btn btn-xs" id="cnBtnNew" title="清空当前编辑区，新建一份笔记">+ 新建</button>
           <button class="btn btn-xs" id="cnBtnLib" title="打开 / 删除已保存的笔记">📂 笔记库 (<span id="cnLibCnt">0</span>) ▾</button>
         </div>
@@ -293,9 +451,12 @@
         <div class="cn-note-wrap">
           <div class="cn-label-row">
             <span>正文内容 <span id="cnActiveTag" class="cn-active-flag"></span></span>
-            <span class="cn-save-status" id="cnSaveStatus">草稿自动暂存</span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button class="btn btn-xs cn-rec-btn" id="cnBtnRec" type="button" title="点击开始录音，再点停止自动走本机 0 元离线识字">🎙 录音</button>
+              <span class="cn-save-status" id="cnSaveStatus">草稿自动暂存</span>
+            </div>
           </div>
-          <textarea class="cn-textarea" id="cnNoteInput" placeholder="逛视频、看爆款时把灵感、金句、要抄的开头都记这里…&#10;&#10;写完记得点上方「💾 保存」存进笔记库。"></textarea>
+          <textarea class="cn-textarea" id="cnNoteInput" placeholder="逛视频、看爆款时把灵感、金句、要抄的开头都记这里…&#10;也可以直接点右上「🎙 录音」口述，停录后本机 0 元自动转成简体中文。&#10;&#10;写完记得点上方「💾 保存」存进笔记库。"></textarea>
         </div>
 
         <div class="cn-tags-box">
@@ -316,7 +477,23 @@
     document.getElementById("cnMiniTab").addEventListener("click", () => { st.open = true; render(); });
     document.getElementById("cnBtnMini").addEventListener("click", () => { st.open = false; st.wide = false; render(); });
     document.getElementById("cnBtnWide").addEventListener("click", () => { st.wide = !st.wide; render(); });
+    document.getElementById("cnBtnFontDec").addEventListener("click", () => {
+      st.fontSize = Math.max(13, (Number(st.fontSize) || 16) - 2);
+      saveUiPrefs();
+      render();
+      const s = document.getElementById("cnSaveStatus");
+      if (s) s.textContent = `字号 ${st.fontSize}px`;
+    });
+    document.getElementById("cnBtnFontInc").addEventListener("click", () => {
+      st.fontSize = Math.min(28, (Number(st.fontSize) || 16) + 2);
+      saveUiPrefs();
+      render();
+      const s = document.getElementById("cnSaveStatus");
+      if (s) s.textContent = `字号 ${st.fontSize}px`;
+    });
     document.getElementById("cnBtnSave").addEventListener("click", saveToLibrary);
+    document.getElementById("cnBtnExportTopic").addEventListener("click", () => exportToSelfTopic(null));
+    document.getElementById("cnBtnRec").addEventListener("click", toggleVoiceRecord);
     document.getElementById("cnBtnNew").addEventListener("click", newNote);
     document.getElementById("cnBtnLib").addEventListener("click", () => {
       st.showLib = !st.showLib;
@@ -415,12 +592,19 @@
             <div class="cn-lib-sub">${tc ? `标签 ${tc} 个 · ` : ""}${esc(String(it.updated_at || "").slice(5, 16))}</div>
           </div>
           <div class="cn-lib-actions">
+            <button class="btn btn-xs" data-cnexport="${it.id}" style="border-color:rgba(223,186,116,0.5);color:#F7E3B5;" title="直接导出到选题库的「自建选题」">导出</button>
             <button class="btn btn-xs" data-cnopen="${it.id}">打开</button>
             <button class="btn btn-xs btn-danger" data-cndel="${it.id}">删除</button>
           </div>
         </div>
       `;
     }).join("");
+    dr.querySelectorAll("[data-cnexport]").forEach((el) =>
+      el.addEventListener("click", () => {
+        const hit = st.libItems.find((x) => x.id === Number(el.dataset.cnexport));
+        if (hit) exportToSelfTopic(hit);
+      })
+    );
     dr.querySelectorAll("[data-cnopen]").forEach((el) =>
       el.addEventListener("click", () => openLibItem(Number(el.dataset.cnopen)))
     );
@@ -462,10 +646,13 @@
     if (tab) tab.classList.toggle("hidden", st.open);
     if (panel) {
       panel.classList.toggle("hidden", !st.open);
-      const w = st.wide ? Math.min(680, Math.round(window.innerWidth * 0.6)) : st.width;
-      panel.style.width = `${w}px`;
-      panel.style.height = st.wide ? `${Math.min(780, window.innerHeight - 96)}px` : `${st.height}px`;
+      const w = st.wide ? Math.min(920, Math.round(window.innerWidth * 0.72)) : st.width;
+      panel.style.width = `${Math.max(320, w)}px`;
+      panel.style.height = st.wide ? `${Math.max(520, window.innerHeight - 92)}px` : `${Math.max(480, Math.min(st.height, window.innerHeight - 92))}px`;
     }
+    const fs = Math.max(13, Math.min(28, Number(st.fontSize) || 16));
+    if (noteEl) { noteEl.style.fontSize = `${fs}px`; noteEl.style.lineHeight = "1.65"; }
+    if (titleEl) { titleEl.style.fontSize = `${Math.max(14, Math.min(20, fs - 1))}px`; }
     if (btnWide) btnWide.textContent = st.wide ? "⤡ 还原" : "⤢ 放大";
     if (titleEl && titleEl.value !== st.title) titleEl.value = st.title;
     if (noteEl && noteEl.value !== st.notes) noteEl.value = st.notes;

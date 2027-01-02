@@ -153,6 +153,7 @@ async function renderHome(container) {
             <div class="flex gap-2 mt-3" style="flex-wrap:wrap;">
               <button class="btn btn-primary btn-sm" onclick="navigate('viral')">开始找爆款 →</button>
               <button class="btn btn-sm" onclick="navigate('dy-favorites')">同步视频收藏</button>
+              <button class="btn btn-sm" id="btnOssFactoryReset" type="button" style="border-color:rgba(239,68,68,0.45);background:rgba(239,68,68,0.10);color:#FCA5A5;" title="清空后台任务、本地视频记录、收藏缓存与搜索记录">↺ 重设出厂版</button>
             </div>
           </div>
         </div>
@@ -457,6 +458,53 @@ async function renderHome(container) {
     if (bm) bm.onclick = () => { target = Math.max(1, target - 1); localStorage.setItem(GOAL_KEY, String(target)); paint(todayPub); };
     if (bp) bp.onclick = () => { target = Math.min(20, target + 1); localStorage.setItem(GOAL_KEY, String(target)); paint(todayPub); };
   }
+
+  document.getElementById("btnOssFactoryReset")?.addEventListener("click", () => {
+    openModal({
+      title: "⚠️ 警告 · 重设出厂版",
+      bodyHtml: `
+        <div style="font-size:13.5px;line-height:1.75;color:#F0EAE0;">
+          <b style="color:#FCA5A5;">警告：确认重设并刷新页面后，以下内容将全部清空、无法恢复：</b><br/><br/>
+          <div style="padding:11px 13px;border-radius:10px;background:rgba(239,68,68,0.11);border:1px solid rgba(239,68,68,0.45);font-size:13px;line-height:1.85;color:#FEE2E2;">
+            • <b>后台运行记录</b>：全部运行任务与报错日志全部没有<br/>
+            • <b>全网找爆款</b>：搜索记录、搜索结果、热评缓存、屏蔽与已看过全部没有<br/>
+            • <b>同步抖音 / 视频收藏</b>：已同步收藏列表与热评缓存全部没有<br/>
+            • <b>我的素材库</b>：本地视频素材大全里的全部记录、笔记与草稿全部没有
+          </div>
+          <label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:12.8px;color:#CFC8BA;cursor:pointer;">
+            <input type="checkbox" id="frDeleteFiles" style="accent-color:#EF4444;" />
+            同时删除素材目录里已下载的视频与逐字稿文件（默认不勾，勾选后不可恢复）
+          </label>
+        </div>
+      `,
+      footHtml: `<button class="btn" onclick="closeModal()">取消</button><button class="btn btn-danger" id="btnConfirmFactoryReset" style="font-weight:700;">确认重设并刷新</button>`,
+      onMount() {
+        document.getElementById("btnConfirmFactoryReset")?.addEventListener("click", async () => {
+          const delFiles = Boolean(document.getElementById("frDeleteFiles")?.checked);
+          const btn = document.getElementById("btnConfirmFactoryReset");
+          btn.disabled = true;
+          btn.textContent = "正在重设…";
+          try {
+            const r = await api("/api/factory-reset", {
+              method: "POST",
+              body: JSON.stringify({ confirm: "RESET", delete_files: delFiles }),
+            });
+            try { localStorage.clear(); sessionStorage.clear(); } catch (_) {}
+            closeModal();
+            toast(`✓ 已重设出厂版${r.deleted_files ? `（同时删除 ${r.deleted_files} 个素材文件）` : "（已保留硬盘原片）"}，正在刷新…`, "ok");
+            setTimeout(() => {
+              location.hash = "#home";
+              location.reload();
+            }, 350);
+          } catch (e) {
+            toast(e.message || "重设失败", "err");
+            btn.disabled = false;
+            btn.textContent = "确认重设并刷新";
+          }
+        });
+      },
+    });
+  });
 
   WB.refreshHomeAdvisor = loadAdvisor;
   WB.refreshHomeGoal = loadGoal;
@@ -2636,12 +2684,8 @@ async function renderArchive(container) {
   }
 
   async function _archLoadTopics() {
-    try {
-      const td = await api("/api/topics");
-      allTopics = td.topics || [];
-    } catch (_) {
-      allTopics = [];
-    }
+    // 开源版锁定了 /api/topics，跳过请求以免打开素材大全产生 403 报错
+    allTopics = [];
   }
 
   async function draw(opts = {}) {

@@ -49,6 +49,30 @@ OSS_LOCKED_API_PREFIXES = (
     "/api/ai/",
 )
 OSS_LOCK_MSG = "该功能属于谋世工作台完整版，私信作者「工作台」获取（299 终身买断）"
+OSS_ALLOWED_VIRAL_PLATS = {
+    "douyin", "抖音", "dy",
+    "bilibili", "b站", "b",
+    "xiaohongshu", "小红书", "xhs", "xiaohongshu_video", "xhs_video", "小红书视频",
+}
+
+
+def _oss_filter_fav_videos(payload: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        return payload
+    raw_items = list(payload.get("items") or [])
+    videos = []
+    locked_img = 0
+    for it in raw_items:
+        ct = str((it or {}).get("content_type") or "")
+        u = str((it or {}).get("url") or "").lower()
+        if ct == "图文" or "/note/" in u:
+            locked_img += 1
+        else:
+            videos.append(it)
+    out = dict(payload)
+    out["items"] = videos
+    out["locked_image_count"] = locked_img
+    return out
 
 
 def _is_oss_locked_api(path: str) -> bool:
@@ -1039,7 +1063,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return _json_resp(self, {"ok": True, "report": tools.get_research_report(int(m_res.group(1)))})
 
             if path == "/api/douyin/favorites":
-                return _json_resp(self, tools.read_douyin_favorites_cache())
+                return _json_resp(self, _oss_filter_fav_videos(tools.read_douyin_favorites_cache()))
 
             if path == "/api/live-news":
                 ind_f = q1("industry").strip()
@@ -2145,7 +2169,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
 
             if path == "/api/douyin/favorites/sync":
                 limit = max(6, min(60, int(body.get("limit") or 30)))
-                return _json_resp(self, tools.fetch_douyin_favorites_via_ego(limit=limit))
+                return _json_resp(self, _oss_filter_fav_videos(tools.fetch_douyin_favorites_via_ego(limit=limit)))
 
             if path == "/api/collect-notes-lib/save":
                 raw_id = body.get("id")
@@ -2244,11 +2268,29 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     rows.append(d)
                 return _json_resp(self, {"ok": True, "items": rows, "count": len(rows)})
 
+            if path == "/api/audio-transcribe":
+                import base64
+                b64 = str(body.get("audio_base64") or "").strip()
+                mime = str(body.get("mime") or "audio/webm").lower()
+                if not b64:
+                    return _err(self, "未收到录音数据")
+                if "," in b64 and b64.startswith("data:"):
+                    b64 = b64.split(",", 1)[1]
+                try:
+                    raw_audio = base64.b64decode(b64)
+                except Exception:
+                    return _err(self, "录音数据解析失败")
+                ext = ".m4a" if ("mp4" in mime or "m4a" in mime) else (".ogg" if "ogg" in mime else (".wav" if "wav" in mime else ".webm"))
+                return _json_resp(self, tools.transcribe_audio_bytes(raw_audio, ext=ext))
+
             if path == "/api/viral-search":
                 import urllib.parse
                 kw = str(body.get("keyword") or "").strip()
                 plat = str(body.get("platform") or "douyin").strip().lower()
+                if plat not in OSS_ALLOWED_VIRAL_PLATS:
+                    return _json_resp(self, {"ok": False, "locked": True, "error": OSS_LOCK_MSG}, 403)
                 sort = str(body.get("sort") or "likes").strip().lower()
+                dur_filter = str(body.get("dur_filter") or "all").strip().lower()
                 # 开源免费版固定最多 5 条（完整版支持 5/10/15/20 档位）
                 limit = max(1, min(5, int(body.get("limit") or 5)))
                 if not kw:
@@ -2267,7 +2309,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     if str(u or "").strip()
                 }
                 excluded_set = db_disliked | req_excludes
-                fetch_limit = min(8, limit + 3)
+                # 内部多取候选池再做时长筛选（避免「≤1 分钟」筛完不够 5 条），最终返回仍严格卡死 limit<=5
+                fetch_limit = min(25 if dur_filter != "all" else 12, limit + (18 if dur_filter != "all" else 5))
 
                 def _filter_excluded(raw_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     out_items: List[Dict[str, Any]] = []
@@ -2279,30 +2322,27 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                             continue
                         if u and u in excluded_set:
                             continue
+                        if dur_filter != "all" and not tools._match_dur_filter(tools._parse_dur_str_sec(x.get("duration", "")), dur_filter):
+                            continue
                         seen_k.add(k_id)
                         out_items.append(x)
                     return out_items
 
                 def _broaden_kws(raw_kw: str) -> List[str]:
                     cands: List[str] = []
-                    # 1) 空格拆词（取较长或后半核心词）
-                    parts = [p.strip() for p in re.split(r"[\s,，/、]+", raw_kw) if p.strip()]
+                    # 1) 仅当用户输入了多词空格/逗号分隔时，拆回有意义的词
+                    parts = [p.strip() for p in re.split(r"[\s,，/、]+", raw_kw) if len(p.strip()) >= 2]
                     if len(parts) > 1:
                         cands.extend(reversed(parts))
-                    # 2) 连续中文词自动拆前/后 2 字核心词（如「超人搏击」->「搏击」「超人」）
-                    if len(raw_kw) >= 4:
+                    # 2) 仅对 >=4 字纯中文词拆前/后 2 字核心词；严禁塞「热门/干货」无关兜底词
+                    if re.fullmatch(r"[\u4e00-\u9fff]{4,}", raw_kw):
                         cands.append(raw_kw[-2:])
                         cands.append(raw_kw[:2])
-                    elif len(raw_kw) == 3:
-                        cands.append(raw_kw[-2:])
-                        cands.append(raw_kw[:2])
-                    # 3) 通用兜底词，确保冷门词也能尽量凑够目标条数
-                    cands.extend(["热门", "干货"])
                     out_c: List[str] = []
                     for c in cands:
                         if c and c != raw_kw and c not in out_c:
                             out_c.append(c)
-                    return out_c[:4]
+                    return out_c[:3]
 
                 if plat in ("xiaohongshu", "小红书", "xhs"):
                     res = tools.search_xiaohongshu_via_ego(kw, sort=sort, limit=fetch_limit)
@@ -2370,7 +2410,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                         "search_url": f"https://search.bilibili.com/video?keyword={urllib.parse.quote(kw)}&order=click",
                     })
 
-                res = tools.search_douyin_videos_via_ego(kw, sort=sort, limit=fetch_limit)
+                res = tools.search_douyin_videos_via_ego(kw, sort=sort, limit=fetch_limit, dur_filter=dur_filter)
                 items = _filter_excluded(list(res.get("items") or []))
                 seen = {str(x.get("url") or x.get("title") or "") for x in items}
                 if res.get("ok") and not res.get("blocked") and not res.get("need_login") and len(items) < limit:
@@ -2378,7 +2418,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                         if len(items) >= limit:
                             break
                         try:
-                            extra = tools.search_douyin_videos_via_ego(fk, sort=sort, limit=fetch_limit)
+                            extra = tools.search_douyin_videos_via_ego(fk, sort=sort, limit=fetch_limit, dur_filter=dur_filter)
                             if extra.get("blocked") or extra.get("need_login"):
                                 break
                             for x in _filter_excluded(extra.get("items") or []):
@@ -2410,12 +2450,19 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 url = str(body.get("url") or "").strip()
                 return _json_resp(self, tools.resolve_viral_play_info_via_ego(url))
 
+            if path == "/api/viral-transcript":
+                url = str(body.get("url") or "").strip()
+                extract = bool(body.get("extract", False))
+                force = bool(body.get("force", False))
+                return _json_resp(self, tools.extract_viral_transcript(url, extract=extract, force=force))
+
             if path == "/api/viral-comments":
                 url = str(body.get("url") or "").strip()
                 limit = max(3, min(20, int(body.get("limit") or 5)))
                 force = bool(body.get("force", False))
                 include_play = bool(body.get("include_play", False))
-                return _json_resp(self, tools.fetch_url_top_comments_via_ego(url, limit=limit, force=force, include_play=include_play))
+                sort = str(body.get("sort") or "hot").strip().lower()
+                return _json_resp(self, tools.fetch_url_top_comments_via_ego(url, limit=limit, force=force, include_play=include_play, sort=sort))
 
             if path == "/api/viral-comments-batch":
                 urls = body.get("urls") or []
@@ -2640,6 +2687,70 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             if path == "/api/tasks/stop":
                 stopped = tools.stop_active_tasks()
                 return _json_resp(self, {"ok": True, "stopped": stopped})
+
+            if path == "/api/factory-reset":
+                if str(body.get("confirm") or "") != "RESET":
+                    return _err(self, "缺少确认参数，已取消重设")
+                delete_files = bool(body.get("delete_files", False))
+                stopped = 0
+                try:
+                    stopped = tools.stop_active_tasks()
+                except Exception:
+                    stopped = 0
+                wipe_tables = (
+                    "creators", "creator_works", "materials", "comments", "notes",
+                    "trend_items", "research_reports", "topics", "topic_versions",
+                    "topic_materials", "tasks", "ops_plans", "trend_briefs",
+                    "chat_messages", "review_records", "viral_disliked", "collect_notes_lib",
+                )
+                conn = db.get_conn()
+                for tbl in wipe_tables:
+                    try:
+                        conn.execute(f"DELETE FROM {tbl}")
+                    except Exception:
+                        pass
+                conn.commit()
+                conn.close()
+                # Clear runtime cache files inside data/ only
+                for fn in ("douyin_favorites_cache.json", "feedback.log", "server.log"):
+                    fp = db.DATA_DIR / fn
+                    if fp.is_file():
+                        try:
+                            fp.unlink()
+                        except Exception:
+                            pass
+                for dname in ("thumbs", "uploads"):
+                    dp = db.DATA_DIR / dname
+                    if dp.is_dir():
+                        for child in dp.iterdir():
+                            try:
+                                if child.is_file():
+                                    child.unlink()
+                            except Exception:
+                                pass
+                # Clear in-memory caches
+                for cache_name in ("_VIRAL_PLAY_CACHE", "_VIRAL_CMT_CACHE", "_VIRAL_TRANS_CACHE"):
+                    cache_obj = getattr(tools, cache_name, None)
+                    if isinstance(cache_obj, dict):
+                        cache_obj.clear()
+                deleted_files = 0
+                if delete_files:
+                    orig_raw = db.get_settings().get("orig_dir", str(db.DEFAULT_ORIG_DIR))
+                    orig_p = pathlib.Path(orig_raw).expanduser().resolve()
+                    home_p = pathlib.Path.home().resolve()
+                    if orig_p != home_p and orig_p != pathlib.Path("/") and len(orig_p.parts) >= 3 and orig_p.is_dir():
+                        allowed_ext = {".mp4", ".mov", ".m4a", ".mp3", ".webm", ".mkv", ".srt", ".md"}
+                        for scan_dir in (orig_p, orig_p / "逐字稿"):
+                            if not scan_dir.is_dir():
+                                continue
+                            for f in scan_dir.iterdir():
+                                if f.is_file() and f.suffix.lower() in allowed_ext:
+                                    try:
+                                        f.unlink()
+                                        deleted_files += 1
+                                    except Exception:
+                                        pass
+                return _json_resp(self, {"ok": True, "stopped": stopped, "deleted_files": deleted_files})
 
             if path == "/api/ops/plans":
                 title = (body.get("title") or "").strip()

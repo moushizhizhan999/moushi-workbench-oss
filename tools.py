@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -43,6 +44,76 @@ BIN_KOUBO_CUT = HOME / ".local/bin/koubo-cut"
 BIN_EGO_BROWSER = HOME / ".local/bin/ego-browser"
 BIN_FFMPEG = HOME / ".local/bin/ffmpeg"
 BIN_KOUBO_LINT = HOME / ".local/bin/koubo-lint"
+
+
+def transcribe_audio_bytes(raw_bytes: bytes, ext: str = ".webm") -> Dict[str, Any]:
+    """Offline 0-yuan voice-note transcription via local ffmpeg + mp4-text (auto-cleans temp files)."""
+    if not raw_bytes or len(raw_bytes) < 512:
+        return {"ok": False, "error": "录音太短或为空，请至少说 1 秒后再停止"}
+    if not BIN_MP4_TEXT.exists():
+        return {"ok": False, "error": "未找到本机 ~/.local/bin/mp4-text"}
+    ff = str(BIN_FFMPEG) if BIN_FFMPEG.exists() else (shutil.which("ffmpeg") or "ffmpeg")
+    safe_ext = ext if re.fullmatch(r"\.[a-z0-9]{2,5}", str(ext or "").lower()) else ".webm"
+    with tempfile.TemporaryDirectory(prefix="wb_voice_") as td:
+        td_p = pathlib.Path(td)
+        in_p = td_p / f"in{safe_ext}"
+        in_p.write_bytes(raw_bytes)
+        out_mp4 = td_p / "voice.mp4"
+        ff_proc = subprocess.run(
+            [ff, "-y", "-hide_banner", "-i", str(in_p), "-vn", "-c:a", "aac", "-ar", "16000", "-ac", "1", "-b:a", "64k", str(out_mp4)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if ff_proc.returncode != 0 or not out_mp4.is_file() or out_mp4.stat().st_size < 512:
+            return {"ok": False, "error": f"录音格式转换失败：{(ff_proc.stderr or '')[-160:]}"}
+        md_dir = td_p / "md"
+        proc = subprocess.run(_mp4_text_cmd(str(out_mp4), out_dir=md_dir), capture_output=True, text=True, timeout=240)
+        out_log = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if proc.returncode != 0:
+            return {"ok": False, "error": f"本机离线识别失败：{out_log[-180:]}"}
+        m = re.search(r"->\s*(/[^\n]+\.md)", out_log)
+        md_path = pathlib.Path(m.group(1).strip()) if m else None
+        if not md_path or not md_path.exists():
+            mds = sorted(md_dir.glob("*.md")) if md_dir.is_dir() else []
+            md_path = mds[0] if mds else None
+        if not md_path:
+            return {"ok": False, "error": "识别完成但未生成文字稿"}
+        parsed = db.parse_mp4_text_markdown(md_path)
+        txt = str(parsed.get("transcript_text") or "").strip()
+        dur = float(parsed.get("duration_sec") or 0.0)
+        if not txt or db.is_garbage_transcript(txt, dur):
+            return {"ok": False, "error": "没听清清晰人声（可能是静音或环境太吵），请重录一次"}
+        return {"ok": True, "text": txt, "duration_sec": dur}
+
+
+def _parse_dur_str_sec(dur_str: str) -> int:
+    s = str(dur_str or "").strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    parts = [p for p in s.split(":") if p.isdigit()]
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + int(parts[1])
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    return 0
+
+
+def _match_dur_filter(sec: int, dur_filter: str) -> bool:
+    df = str(dur_filter or "all").strip().lower()
+    if not df or df == "all":
+        return True
+    if sec <= 0:
+        return False
+    if df == "le60":
+        return sec <= 60
+    if df == "60_180":
+        return 60 < sec <= 180
+    if df == "180_600":
+        return 180 < sec <= 600
+    if df == "gt600":
+        return sec > 600
+    return True
 
 # Track live running subprocesses so user can stop tasks safely.
 ACTIVE_PROCS: Dict[str, subprocess.Popen] = {}
@@ -588,6 +659,60 @@ def _transcode_to_h264(tid: str, out_mp4: pathlib.Path, codec: str) -> Optional[
     return None
 
 
+_EGO_DOUYIN_WARM_LOCK = threading.Lock()
+_EGO_WARM_DOUYIN_OPEN_JS = r"""
+async function _openWarmDouyinPage() {
+  const _WARM = "wb douyin warm";
+  let task = null;
+  let page = null;
+  let reused = false;
+  try {
+    const spList = await listTaskSpaces();
+    const found = (spList || []).find((s) => s && s.name === _WARM && s.ownership !== "user");
+    if (found) {
+      try {
+        task = await useTaskSpace(_WARM);
+      } catch (_) {
+        task = await claimTaskSpace(_WARM);
+      }
+      const pages = await task.pages().catch(() => []);
+      page = (pages && pages.length) ? pages[0] : task.page("p1");
+    } else {
+      task = await createTaskSpace(_WARM);
+      page = task.page("p1");
+    }
+  } catch (_) {
+    task = await createTaskSpace(_WARM + " " + Date.now().toString(36));
+    page = task.page("p1");
+  }
+  let onDouyin = false;
+  try {
+    const st = await page.evaluate(() => ({ host: location.hostname || "", rs: document.readyState }));
+    if (st && st.host.includes("douyin.com") && (st.rs === "complete" || st.rs === "interactive")) {
+      onDouyin = true;
+      reused = true;
+    }
+  } catch (_) {}
+  if (!onDouyin) {
+    try {
+      await page.goto("https://www.douyin.com/", { waitUntil: "domcontentloaded", timeout: 22000 });
+    } catch (_) {}
+    for (let w = 0; w < 5; w++) {
+      try {
+        const st = await page.evaluate(() => ({ host: location.hostname || "", rs: document.readyState }));
+        if (st && st.host.includes("douyin.com")) {
+          onDouyin = true;
+          if (st.rs === "complete" || st.rs === "interactive") break;
+        }
+      } catch (_) {}
+      await new Promise((r) => setTimeout(r, 700));
+    }
+  }
+  return { task, page, onDouyin, reused };
+}
+"""
+
+
 def _download_douyin_via_ego_browser(
     tid: str,
     url: str,
@@ -663,23 +788,35 @@ const vidMatch = targetUrl.match(/\/video\/(\d+)/);
 const vidId = vidMatch ? vidMatch[1] : "";
 const tStart = Date.now();
 const BUDGET_MS = 52000;
-const _space = "workbench douyin fetch " + Date.now().toString(36) + "-" + Math.floor(Math.random() * 46656).toString(36);
-const task = await createTaskSpace(_space);
+const _useWarm = Boolean(vidId);
+let task = null;
+let page = null;
+let _warmReused = false;
+if (_useWarm) {
+  const w = await _openWarmDouyinPage();
+  task = w.task;
+  page = w.page;
+  _warmReused = w.reused;
+} else {
+  const _space = "workbench douyin fetch " + Date.now().toString(36) + "-" + Math.floor(Math.random() * 46656).toString(36);
+  task = await createTaskSpace(_space);
+  page = task.page("p1");
+}
 try {
-  const page = task.page("p1");
-  const openUrl = vidId ? "https://www.douyin.com/" : targetUrl;
-  try {
-    await page.goto(openUrl, { waitUntil: "domcontentloaded", timeout: 22000 });
-  } catch (_) {
-    await new Promise((r) => setTimeout(r, 1200));
-  }
-  for (let w = 0; w < 5; w++) {
-    if ((Date.now() - tStart) > BUDGET_MS - 26000) break;
+  if (!_useWarm) {
     try {
-      const rs = await page.evaluate(() => document.readyState);
-      if (rs === "complete" || rs === "interactive") break;
-    } catch (_) {}
-    await new Promise((r) => setTimeout(r, 600));
+      await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 22000 });
+    } catch (_) {
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+    for (let w = 0; w < 5; w++) {
+      if ((Date.now() - tStart) > BUDGET_MS - 26000) break;
+      try {
+        const rs = await page.evaluate(() => document.readyState);
+        if (rs === "complete" || rs === "interactive") break;
+      } catch (_) {}
+      await new Promise((r) => setTimeout(r, 600));
+    }
   }
   let info = { title: "", desc: "", videoUrl: "", audioUrl: "", directUrl: "", videoCandidates: [], audioCandidates: [], pageUrl: "", usedDetailApi: false };
   const addUniq = (arr, u) => { if (u && !u.startsWith("blob:") && !arr.includes(u)) arr.push(u); };
@@ -790,18 +927,19 @@ try {
   info.pageUrl = info.pageUrl || meta.pageUrl;
   console.log("__EGO_JSON__" + JSON.stringify(info));
 } finally {
-  await task.finish({ keep: [] });
+  if (!_useWarm && task) await task.finish({ keep: [] });
 }
 """
-    wrapped_js = f"const targetUrl = {json.dumps(url)};\n" + js.replace("const targetUrl = process.argv[1];\n", "")
+    wrapped_js = _EGO_WARM_DOUYIN_OPEN_JS + f"\nconst targetUrl = {json.dumps(url)};\n" + js.replace("const targetUrl = process.argv[1];\n", "")
     try:
-        proc = subprocess.run(
-            [str(BIN_EGO_BROWSER), "nodejs"],
-            input=wrapped_js,
-            capture_output=True,
-            text=True,
-            timeout=75,
-        )
+        with _EGO_DOUYIN_WARM_LOCK:
+            proc = subprocess.run(
+                [str(BIN_EGO_BROWSER), "nodejs"],
+                input=wrapped_js,
+                capture_output=True,
+                text=True,
+                timeout=75,
+            )
     except Exception as e:
         _update_task(tid, append_log=f"ego-browser 调用失败：{e}")
         return None
@@ -2105,9 +2243,9 @@ def _fmt_cn_count(n: Any) -> str:
     return str(v)
 
 
-def search_douyin_videos_via_ego(keyword: str, sort: str = "likes", limit: int = 50) -> Dict[str, Any]:
+def search_douyin_videos_via_ego(keyword: str, sort: str = "likes", limit: int = 50, dur_filter: str = "all") -> Dict[str, Any]:
     """Search public Douyin videos inside user's logged-in ego-browser session via same-origin XHR
-    so page's own signing layer signs requests. Returns real digg/collect/share/comment stats.
+    so page's own signing layer signs requests. Excludes photo notes and supports server-side dur_filter.
     Default sort_type=1 (最多点赞). Strictly stops on verify_check / service_empty."""
     import urllib.parse
     kw = (keyword or "").strip()
@@ -2115,36 +2253,27 @@ def search_douyin_videos_via_ego(keyword: str, sort: str = "likes", limit: int =
         return {"ok": False, "error": "请输入搜索关键词", "items": []}
     if not BIN_EGO_BROWSER.exists():
         return {"ok": False, "error": "未找到本机 ego-browser，无法自动读取抖音搜索结果", "items": []}
-    sort_type = 1 if sort != "default" else 0
+    sort_type = 2 if sort == "latest" else (0 if sort == "default" else 1)
+    df = str(dur_filter or "all").strip().lower()
     search_page_url = f"https://www.douyin.com/search/{urllib.parse.quote(kw)}?type=video"
-    js = f"""
+    js = _EGO_WARM_DOUYIN_OPEN_JS + f"""
 const keyword = {json.dumps(kw)};
 const targetCount = {int(limit)};
 const sortType = {int(sort_type)};
+const durFilter = {json.dumps(df)};
 const tStart = Date.now();
 const BUDGET_MS = 68000;
-const _space = "wb douyin viral api search " + Date.now().toString(36) + "-" + Math.floor(Math.random() * 46656).toString(36);
-const task = await createTaskSpace(_space);
+const _warm = await _openWarmDouyinPage();
+const page = _warm.page;
 try {{
-  const page = task.page("p1");
-  try {{
-    await page.goto("https://www.douyin.com/", {{ waitUntil: "domcontentloaded", timeout: 22000 }});
-  }} catch (_) {{
-    // 即使 domcontentloaded 超时，可能已 commit 到 interactive，继续探测后再决定
-  }}
-  for (let w = 0; w < 5; w++) {{
-    if ((Date.now() - tStart) > BUDGET_MS - 12000) break;
-    await new Promise((r) => setTimeout(r, 800));
-    try {{
-      const rs = await page.evaluate(() => document.readyState);
-      if (rs === "complete" || rs === "interactive") break;
-    }} catch (_) {{}}
-  }}
+  if (!_warm.onDouyin) {{
+    console.log("__WB_JSON__" + JSON.stringify({{ ok: false, blocked: true, error: "打开抖音页面超时，请稍后重试", items: [] }}));
+  }} else {{
   const headText = await page.evaluate(() => (document.title + " " + (document.body?.innerText || "").slice(0, 600))).catch(() => "");
   if (/验证码中间页|拖动滑块|人机验证|安全验证/.test(headText)) {{
     console.log("__WB_JSON__" + JSON.stringify({{ ok: false, blocked: true, error: "抖音弹出验证码，请先在 Ego Lite 手动完成验证后再试", items: [] }}));
   }} else {{
-    await new Promise((r) => setTimeout(r, 1500));
+    if (!_warm.reused) await new Promise((r) => setTimeout(r, 1200));
     const BASE = "device_platform=webapp&aid=6383&channel=channel_pc_web";
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const get = async (url) => {{
@@ -2165,7 +2294,17 @@ try {{
     let sid = "";
     let scanned = 0;
     let out = {{ ok: true, blocked: false, scanned: 0, items }};
-    for (let p = 0; p < 8 && items.length < targetCount; p++) {{
+    const maxPages = durFilter !== "all" ? 14 : 8;
+    const matchDur = (s) => {{
+      if (!durFilter || durFilter === "all") return true;
+      if (s <= 0) return false;
+      if (durFilter === "le60") return s <= 60;
+      if (durFilter === "60_180") return s > 60 && s <= 180;
+      if (durFilter === "180_600") return s > 180 && s <= 600;
+      if (durFilter === "gt600") return s > 600;
+      return true;
+    }};
+    for (let p = 0; p < maxPages && items.length < targetCount; p++) {{
       if ((Date.now() - tStart) > BUDGET_MS - 3000) break;
       const size = offset ? 10 : 20;
       const apiUrl = `https://www.douyin.com/aweme/v1/web/search/item/?${{BASE}}&search_channel=aweme_video_web&keyword=${{encodeURIComponent(keyword)}}&sort_type=${{sortType}}&offset=${{offset}}&count=${{size}}&search_id=${{sid}}`;
@@ -2202,6 +2341,10 @@ try {{
       const au = a.author || {{}};
       const durMs = a.duration || (a.video && a.video.duration) || 0;
       const durS = Math.round(durMs / 1000);
+      const imgList = Array.isArray(a.images) ? a.images : [];
+      const isNote = Boolean(imgList.length > 0 || Number(a.aweme_type) === 68 || Number(a.aweme_type) === 2 || durS <= 0);
+      if (isNote) continue;
+      if (!matchDur(durS)) continue;
       const coverList = (a.video && a.video.cover && a.video.cover.url_list) || [];
       const rawDesc = String(a.desc || "");
       const tagList = [];
@@ -2215,6 +2358,16 @@ try {{
         const tg = hm && hm[1] ? String(hm[1]).trim() : "";
         if (tg && !tagList.includes(tg)) tagList.push(tg);
       }}
+      const _vid = a.video || {{}};
+      const _brs = (Array.isArray(_vid.bit_rate) ? _vid.bit_rate : [])
+        .filter((b) => b && b.is_bytevc1 === 0 && b.format !== "dash" && b.play_addr && Array.isArray(b.play_addr.url_list) && b.play_addr.url_list.length)
+        .sort((x, y) => (x.bit_rate || 0) - (y.bit_rate || 0));
+      const _surls = [];
+      for (const b of _brs) for (const u of b.play_addr.url_list) if (u && !/media-video/i.test(u) && !_surls.includes(u)) _surls.push(u);
+      const _paH = (_vid.play_addr_h264 && _vid.play_addr_h264.url_list) || [];
+      for (const u of _paH) if (u && !/media-video/i.test(u) && !_surls.includes(u)) _surls.push(u);
+      const _pa = (_vid.play_addr && _vid.play_addr.url_list) || [];
+      for (const u of _pa) if (u && !/media-video/i.test(u) && !_surls.includes(u)) _surls.push(u);
       items.push({{
         video_id: a.aweme_id,
         title: rawDesc.replace(/\\s+/g, " ").trim().slice(0, 90) || ("抖音视频 " + a.aweme_id),
@@ -2228,6 +2381,7 @@ try {{
         duration_s: durS,
         cover: coverList[0] || "",
         create_time: a.create_time || 0,
+        stream_urls: _surls.slice(0, 8),
         url: "https://www.douyin.com/video/" + a.aweme_id,
       }});
     }}
@@ -2239,14 +2393,14 @@ try {{
   }}
   console.log("__WB_JSON__" + JSON.stringify(out));
   }}
+  }}
 }} catch (e) {{
   const em = String(e && e.message || e);
   console.log("__WB_JSON__" + JSON.stringify({{ ok: false, error: /timed out/i.test(em) ? "抖音页面响应超时，请稍后重试" : ("抖音页面脚本异常：" + em.slice(0, 140)), items: [] }}));
-}} finally {{
-  await task.finish({{ keep: [] }});
 }}
 """
-    res, err = _run_ego_js(js, timeout_sec=95, task_type="search", task_title=f"抖音搜视频：{kw[:30]}")
+    with _EGO_DOUYIN_WARM_LOCK:
+        res, err = _run_ego_js(js, timeout_sec=95, task_type="search", task_title=f"抖音搜视频：{kw[:30]}")
     if err:
         return {"ok": False, "error": f"读取抖音搜索接口失败：{err}", "items": []}
     if not res:
@@ -2260,8 +2414,19 @@ try {{
             "items": [],
         }
     raw_items = res.get("items") or []
+    now_ts = time.time()
     cleaned = []
     for it in raw_items:
+        vid_s = str(it.get("video_id") or "").strip()
+        s_urls = [str(u).strip() for u in (it.get("stream_urls") or []) if u and "/media-video" not in str(u).lower()]
+        if vid_s and s_urls:
+            _VIRAL_PLAY_CACHE[vid_s] = (now_ts, {
+                "ok": True,
+                "mode": "proxy",
+                "stream_url": s_urls[0],
+                "stream_urls": s_urls[:8],
+                "src": "/api/viral-stream?url=" + urllib.parse.quote(s_urls[0], safe=""),
+            })
         dur_s = int(it.get("duration_s") or 0)
         dur_str = f"{dur_s // 60}:{dur_s % 60:02d}" if dur_s > 0 else ""
         digg = int(it.get("digg") or 0)
@@ -2448,37 +2613,15 @@ def fetch_douyin_favorites_via_ego(limit: int = 30) -> Dict[str, Any]:
     Strictly read-only and stops on login wall or verification."""
     if not BIN_EGO_BROWSER.exists():
         return {"ok": False, "error": "未找到本机 ego-browser，无法读取抖音收藏", "items": []}
-    js = f"""
+    js = _EGO_WARM_DOUYIN_OPEN_JS + f"""
 const targetCount = {int(limit)};
 const tStart = Date.now();
 const BUDGET_MS = 95000;
-const _space = "wb douyin favorites sync " + Date.now().toString(36) + "-" + Math.floor(Math.random() * 46656).toString(36);
-const task = await createTaskSpace(_space);
 let phase = "goto";
 try {{
-  const page = task.page("p1");
-  try {{
-    await page.goto("https://www.douyin.com/", {{ waitUntil: "domcontentloaded", timeout: 25000 }});
-  }} catch (_) {{
-    const curHost = await page.evaluate(() => location.hostname || "").catch(() => "");
-    if (!curHost.includes("douyin.com") && (Date.now() - tStart) < BUDGET_MS - 20000) {{
-      try {{
-        await page.goto("https://www.douyin.com/jingxuan", {{ waitUntil: "domcontentloaded", timeout: 25000 }});
-      }} catch (__) {{}}
-    }}
-  }}
-  let onDouyin = false;
-  for (let w = 0; w < 5; w++) {{
-    if ((Date.now() - tStart) > BUDGET_MS - 15000) break;
-    try {{
-      const st = await page.evaluate(() => ({{ host: location.hostname || "", rs: document.readyState }}));
-      if (st && st.host.includes("douyin.com")) {{
-        onDouyin = true;
-        if (st.rs === "complete" || st.rs === "interactive") break;
-      }}
-    }} catch (_) {{}}
-    await new Promise((r) => setTimeout(r, 800));
-  }}
+  const _warm = await _openWarmDouyinPage();
+  const page = _warm.page;
+  const onDouyin = _warm.onDouyin;
   if (!onDouyin) {{
     console.log("__WB_JSON__" + JSON.stringify({{ ok: false, error: "打开抖音页面超时（ego lite 连接抖音较慢），请稍后重试", items: [] }}));
   }} else {{
@@ -2487,7 +2630,7 @@ try {{
     if (/验证码中间页|拖动滑块|人机验证|安全验证/.test(headText)) {{
       console.log("__WB_JSON__" + JSON.stringify({{ ok: false, blocked: true, error: "抖音弹出验证码，请先在 Ego Lite 手动完成验证后再同步收藏", items: [] }}));
     }} else {{
-      await new Promise((r) => setTimeout(r, 500));
+      if (!_warm.reused) await new Promise((r) => setTimeout(r, 500));
       phase = "dispatch_fav_job";
       // 异步启动页内 fetch + Node 轮询，避开 ego-browser 单次 page.evaluate 15 秒硬超时
       // （抖音 listcollection 返回约 1.2MB JSON，冷态常见耗时 14~20 秒）
@@ -2614,11 +2757,10 @@ try {{
   const em = String(e && e.message || e);
   const label = phase === "goto" ? "打开抖音页面超时" : `拉取抖音收藏在 ${{phase}} 步骤超时`;
   console.log("__WB_JSON__" + JSON.stringify({{ ok: false, error: /timed out/i.test(em) ? `${{label}}，请稍后重试` : ("抖音页面脚本异常：" + em.slice(0, 140)), items: [] }}));
-}} finally {{
-  await task.finish({{ keep: [] }});
 }}
 """
-    res, err = _run_ego_js(js, timeout_sec=110, task_type="creator", task_title="拉取抖音收藏夹")
+    with _EGO_DOUYIN_WARM_LOCK:
+        res, err = _run_ego_js(js, timeout_sec=110, task_type="creator", task_title="拉取抖音收藏夹")
     if err:
         return {"ok": False, "error": f"同步收藏失败：{err}", "items": []}
     if not res or not res.get("ok"):
@@ -2682,7 +2824,170 @@ def _local_or_cached_viral_play(target: str, vid: str = "") -> Optional[Dict[str
     return None
 
 
-def fetch_url_top_comments_via_ego(url: str, limit: int = 5, force: bool = False, include_play: bool = False) -> Dict[str, Any]:
+_CMT_TOPIC_STOPWORDS = {
+    "我们", "你们", "他们", "她们", "这个", "那个", "什么", "怎么", "怎样", "可以", "不是", "就是",
+    "没有", "还是", "真的", "感觉", "一下", "一个", "一些", "已经", "现在", "觉得", "不要", "不能",
+    "因为", "所以", "如果", "但是", "然后", "这么", "那么", "自己", "别人", "大家", "知道", "看到",
+    "时候", "这种", "那样", "哈哈", "哈哈哈", "视频", "博主", "谢谢", "感谢", "厉害", "支持", "确实",
+    "还有", "其实", "应该", "需要", "可能", "肯定", "非常", "比较", "一点", "直接", "开始", "出来",
+    "进去", "这样", "一样", "很多", "完全", "或者", "不过", "只是", "一直", "而且", "为了", "虽然",
+    "只要", "关于", "来说", "之后", "之前", "这里", "那里", "多少", "为什么", "多少钱", "怎么弄",
+    "能不能", "是不是", "有没有", "不知道", "我觉得", "感觉这", "我感觉", "也是", "都是", "这是",
+    "那是", "我的", "你的", "他的", "她的", "真的太", "太牛", "牛逼", "有用", "没用",
+}
+
+
+def _fmt_cmt_time(ts_sec: Any) -> str:
+    try:
+        t = int(ts_sec or 0)
+    except Exception:
+        return ""
+    if t <= 0:
+        return ""
+    try:
+        d = dt.datetime.fromtimestamp(t)
+        now_y = dt.datetime.now().year
+        if d.hour == 0 and d.minute == 0 and d.second == 0:
+            return d.strftime("%m-%d") if d.year == now_y else d.strftime("%Y-%m-%d")
+        return d.strftime("%m-%d %H:%M") if d.year == now_y else d.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+def _extract_hot_comment_topics(items: List[Dict[str, Any]], max_topics: int = 5) -> List[Dict[str, Any]]:
+    if not items or len(items) < 2:
+        return []
+    term_docs: Dict[str, int] = {}
+    for it in items:
+        raw = str(it.get("content") or "")
+        cleaned = re.sub(r"\[[^\]]{1,8}\]", " ", raw)
+        cleaned = re.sub(r"https?://\S+", " ", cleaned)
+        seen_in_doc = set()
+        for m in re.findall(r"[A-Za-z][A-Za-z0-9_+.-]{2,18}", cleaned):
+            w = m.lower()
+            if w in ("http", "https", "www", "com", "amp", "quot"):
+                continue
+            seen_in_doc.add(w)
+        for seg in re.findall(r"[\u4e00-\u9fff]{2,}", cleaned):
+            n = len(seg)
+            for size in (2, 3):
+                if n < size:
+                    continue
+                for i in range(n - size + 1):
+                    g = seg[i : i + size]
+                    if g in _CMT_TOPIC_STOPWORDS:
+                        continue
+                    if g[0] in "的了是在和有我就你他她它这那也都很还就去到说看用把被让给对从着过吗呢吧啊哦嘛呀":
+                        continue
+                    if g[-1] in "的了着过吗呢吧啊哦嘛呀啦哈":
+                        continue
+                    seen_in_doc.add(g)
+        for t in seen_in_doc:
+            term_docs[t] = term_docs.get(t, 0) + 1
+    cands = [(t, c) for t, c in term_docs.items() if c >= 2]
+    cands.sort(key=lambda kv: (kv[1], len(kv[0])), reverse=True)
+    picked: List[Dict[str, Any]] = []
+    for t, c in cands:
+        if any(t in p["term"] and c <= p["count"] for p in picked):
+            continue
+        if any(p["term"] in t and len(p["term"]) < len(t) and p["count"] == c for p in picked):
+            picked = [p for p in picked if not (p["term"] in t and p["count"] == c)]
+        picked.append({"term": t, "count": c})
+        if len(picked) >= max_topics:
+            break
+    return picked
+
+
+_JUNK_CMT_EXACT = {
+    "沙发", "第一", "前排", "打卡", "签到", "蹲", "蹲一个", "蹲后续", "插眼", "眼",
+    "mark", "马住", "码住", "收藏", "收藏了", "已收藏", "赞", "赞一个", "顶", "顶一个",
+    "好", "好的", "不错", "挺好", "真好", "牛", "牛逼", "牛啊", "厉害", "绝了", "太绝了",
+    "笑死", "笑死我了", "哈哈", "哈哈哈", "哈哈哈哈", "呵呵", "嘻嘻", "确实", "是的", "对",
+    "对对对", "支持", "加油", "路过", "来了", "围观", "吃瓜", "感谢", "谢谢", "感谢分享",
+    "谢谢分享", "学习了", "学到了", "有用", "干货", "真实", "太真实了", "nb", "yyds", "nice",
+    "good", "cool", "ok", "yes", "lol", "omg", "泪目", "破防了", "无语", "离谱", "服了",
+    "泪崩", "泪奔", "泣不成声", "哭死", "呜呜", "呜呜呜", "啊啊", "啊啊啊", "awsl",
+}
+
+
+def _is_meaningless_comment(raw: str) -> bool:
+    s = str(raw or "").strip()
+    if not s:
+        return True
+    cleaned = re.sub(r"[\[［][^\]］]{1,12}[\]］]", "", s)
+    cleaned = re.sub(r"https?://\S+", "", cleaned)
+    cleaned = re.sub(r"@[^\s@]{1,24}", "", cleaned)
+    letters = "".join(re.findall(r"[\u4e00-\u9fffA-Za-z]", cleaned)).lower()
+    if len(letters) < 2 or len(set(letters)) == 1 or letters in _JUNK_CMT_EXACT:
+        return True
+    return False
+
+
+def _build_cmt_payload(
+    raw_items: List[Dict[str, Any]],
+    *,
+    platform: str,
+    url: str,
+    sort_mode: str = "hot",
+    max_c: int = 5,
+    total_comments: int = 0,
+    exhausted: bool = False,
+    cached: bool = False,
+    ok: bool = True,
+    error: str = "",
+    blocked: bool = False,
+    native_latest: bool = False,
+) -> Dict[str, Any]:
+    mode = "latest" if str(sort_mode or "").lower() == "latest" else "hot"
+    enriched: List[Dict[str, Any]] = []
+    seen = set()
+    filtered_junk = 0
+    for it in raw_items:
+        txt = str(it.get("content") or "").strip()
+        if not txt or txt in seen:
+            continue
+        seen.add(txt)
+        if _is_meaningless_comment(txt):
+            filtered_junk += 1
+            continue
+        lk = int(it.get("likes") or 0)
+        rp = int(it.get("replies") or 0)
+        ct = int(it.get("create_time") or 0)
+        enriched.append({
+            "author": str(it.get("author") or "网友")[:20],
+            "content": txt[:180],
+            "likes": lk,
+            "likes_text": str(it.get("likes_text") or _fmt_cn_count(lk)),
+            "replies": rp,
+            "replies_text": _fmt_cn_count(rp) if rp > 0 else "0",
+            "create_time": ct,
+            "time_text": _fmt_cmt_time(ct),
+            "hot_score": lk + rp * 5,
+        })
+    items_hot = sorted(enriched, key=lambda x: (x["hot_score"], x["likes"], x["create_time"]), reverse=True)[:50]
+    items_latest = sorted(enriched, key=lambda x: (x["create_time"], x["likes"]), reverse=True)[:50]
+    active_full = items_latest if mode == "latest" else items_hot
+    return {
+        "ok": ok,
+        "platform": platform,
+        "url": url,
+        "sort_mode": mode,
+        "native_latest": native_latest,
+        "items": active_full[:max_c],
+        "items_hot": items_hot,
+        "items_latest": items_latest,
+        "hot_topics": _extract_hot_comment_topics(items_hot),
+        "sampled_count": len(enriched),
+        "filtered_junk_count": filtered_junk,
+        "total_comments": int(total_comments or len(enriched)),
+        "exhausted": exhausted,
+        "cached": cached,
+        "error": error,
+        "blocked": blocked,
+    }
+
+
+def fetch_url_top_comments_via_ego(url: str, limit: int = 5, force: bool = False, include_play: bool = False, sort: str = "hot") -> Dict[str, Any]:
     """Read top visible comments for a viral video URL via authorized ego-browser session.
     Strictly stops on login wall or CAPTCHA. Cached in memory for 30 minutes.
     When include_play=True on Douyin videos, also resolves H.264 stream URL in the same browser session."""
@@ -2692,22 +2997,25 @@ def fetch_url_top_comments_via_ego(url: str, limit: int = 5, force: bool = False
         return {"ok": False, "status": "missing_url", "error": "缺少有效的视频链接", "items": []}
 
     plat = detect_platform_from_url(target)
-    max_c = max(3, min(20, int(limit or 5)))
+    sort_mode = "latest" if str(sort or "").lower() == "latest" else "hot"
+    max_c = max(3, min(20, int(limit or 10)))
     now = time.time()
 
     dy_m = re.search(r"douyin\.com/(video|note)/(\d+)", target, re.I)
     dy_kind = dy_m.group(1).lower() if dy_m else ""
     dy_vid = dy_m.group(2) if dy_m else ""
     bv_m = re.search(r"(BV[0-9A-Za-z]{8,14})", target)
+    cache_key = f"{target}#bili_{sort_mode}" if ("bilibili.com" in target and bv_m) else target
 
     cached_cmt: Optional[Dict[str, Any]] = None
     if not force:
-        hit = _VIRAL_CMT_CACHE.get(target)
+        hit = _VIRAL_CMT_CACHE.get(cache_key)
         if hit and (now - hit[0]) < _VIRAL_CMT_TTL:
             hp = hit[1]
-            h_items = hp.get("items") or []
+            pool_key = "items_latest" if sort_mode == "latest" else "items_hot"
+            h_items = hp.get(pool_key) if isinstance(hp.get(pool_key), list) else (hp.get("items") or [])
             if len(h_items) >= max_c or hp.get("exhausted"):
-                cached_cmt = {**hp, "items": h_items[:max_c], "exhausted": len(h_items) <= max_c, "cached": True}
+                cached_cmt = {**hp, "sort_mode": sort_mode, "items": h_items[:max_c], "exhausted": len(h_items) <= max_c, "cached": True}
 
     cached_play: Optional[Dict[str, Any]] = None
     if include_play:
@@ -2731,8 +3039,12 @@ def fetch_url_top_comments_via_ego(url: str, limit: int = 5, force: bool = False
     # B站直接走官方同源评论接口（彻底避免 Shadow DOM 抓出 CSS 垃圾代码）
     if "bilibili.com" in target and bv_m:
         bvid = bv_m.group(1)
+        b_mode = 2 if sort_mode == "latest" else 3
+        b_fallback_sort = 0 if sort_mode == "latest" else 2
         bjs = f"""
 const bvid = {json.dumps(bvid)};
+const bMode = {b_mode};
+const bFallbackSort = {b_fallback_sort};
 const tStart = Date.now();
 const BUDGET_MS = 28000;
 const _space = "wb bili comments " + Date.now().toString(36) + "-" + Math.floor(Math.random() * 46656).toString(36);
@@ -2752,7 +3064,7 @@ try {{
     }} catch (_) {{}}
     await new Promise((r) => setTimeout(r, 500));
   }}
-  const out = await page.evaluate(async (bv) => {{
+  const out = await page.evaluate(async (bv, mode, fbSort) => {{
     const fetchJson = async (u, ms) => {{
       const ac = new AbortController();
       const tm = setTimeout(() => ac.abort(), ms);
@@ -2769,20 +3081,23 @@ try {{
     const v = await fetchJson(`https://api.bilibili.com/x/web-interface/view?bvid=${{encodeURIComponent(bv)}}`, 8000);
     if (!v || v.__err) return {{ ok: false, error: (v && v.__err) || "未获取到 B站视频信息", items: [] }};
     const aid = v && v.data && v.data.aid;
+    const total = Number((v && v.data && v.data.stat && v.data.stat.reply) || 0);
     if (!aid) return {{ ok: false, error: "未获取到 B站视频 aid", items: [] }};
-    let rep = await fetchJson(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${{aid}}&mode=3&ps=20`, 8000);
+    let rep = await fetchJson(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${{aid}}&mode=${{mode}}&ps=30`, 8000);
     let list = (rep && rep.data && rep.data.replies) || [];
     if (!list.length) {{
-      rep = await fetchJson(`https://api.bilibili.com/x/v2/reply?type=1&oid=${{aid}}&sort=2&ps=20`, 8000);
+      rep = await fetchJson(`https://api.bilibili.com/x/v2/reply?type=1&oid=${{aid}}&sort=${{fbSort}}&ps=30`, 8000);
       list = (rep && rep.data && rep.data.replies) || [];
     }}
     const items = list.map((r) => ({{
       author: String((r.member && r.member.uname) || "观众").slice(0, 20),
       content: String((r.content && r.content.message) || "").replace(/\\s+/g, " ").trim().slice(0, 180),
-      likes_text: String(r.like || 0),
+      likes: Number(r.like || 0),
+      replies: Number(r.rcount || 0),
+      create_time: Number(r.ctime || 0),
     }})).filter((x) => x.content);
-    return {{ ok: true, blocked: false, items }};
-  }}, bvid);
+    return {{ ok: true, blocked: false, total: Number((rep && rep.data && rep.data.page && rep.data.page.count) || total || items.length), items }};
+  }}, bvid, bMode, bFallbackSort);
   console.log("__WB_JSON__" + JSON.stringify(out));
 }} catch (e) {{
   console.log("__WB_JSON__" + JSON.stringify({{ ok: false, error: "B站评论脚本异常：" + String(e && e.message || e).slice(0, 140), items: [] }}));
@@ -2790,30 +3105,28 @@ try {{
   await task.finish({{ keep: [] }});
 }}
 """
-        bres, berr = _run_ego_js(bjs, timeout_sec=40, task_type="creator", task_title=f"抓取 B站热评：{bvid}")
+        bres, berr = _run_ego_js(bjs, timeout_sec=40, task_type="creator", task_title=f"抓取 B站{'最新' if sort_mode == 'latest' else '热'}评：{bvid}")
         if berr:
             return {"ok": False, "status": "error", "error": berr, "items": [], "play": cached_play}
         if not bres or not bres.get("ok"):
             return {"ok": False, "status": "error", "error": (bres or {}).get("error") or "未拿到 B站评论", "items": [], "play": cached_play}
-        parsed_b: List[Dict[str, Any]] = []
-        seen_b = set()
-        for it in (bres.get("items") or []):
-            c = str(it.get("content") or "").strip()
-            if not c or c in seen_b:
-                continue
-            seen_b.add(c)
-            lk = _parse_cn_count(it.get("likes_text")) or 0
-            parsed_b.append({
-                "author": str(it.get("author") or "观众")[:20],
-                "content": c[:180],
-                "likes": lk,
-                "likes_text": _fmt_cn_count(lk),
-            })
-        parsed_b.sort(key=lambda x: x["likes"], reverse=True)
-        full_b = parsed_b[:50]
-        if full_b:
-            _VIRAL_CMT_CACHE[target] = (now, {"ok": True, "platform": "B站", "url": target, "items": full_b, "exhausted": True, "cached": False})
-        res_b: Dict[str, Any] = {"ok": True, "platform": "B站", "url": target, "items": full_b[:max_c], "cached": False}
+        cache_obj_b = _build_cmt_payload(
+            bres.get("items") or [],
+            platform="B站",
+            url=target,
+            sort_mode=sort_mode,
+            max_c=50,
+            total_comments=int(bres.get("total") or 0),
+            exhausted=True,
+            cached=False,
+            native_latest=(sort_mode == "latest"),
+        )
+        if cache_obj_b["items"]:
+            _VIRAL_CMT_CACHE[cache_key] = (now, cache_obj_b)
+        res_b: Dict[str, Any] = {
+            **cache_obj_b,
+            "items": (cache_obj_b["items_latest"] if sort_mode == "latest" else cache_obj_b["items_hot"])[:max_c],
+        }
         if include_play and cached_play is not None:
             res_b["play"] = cached_play
         return res_b
@@ -2822,27 +3135,15 @@ try {{
     if dy_vid and BIN_EGO_BROWSER.exists():
         need_cmt_js = "true" if cached_cmt is None else "false"
         need_play_js = "true" if need_play else "false"
-        djs = f"""
+        djs = _EGO_WARM_DOUYIN_OPEN_JS + f"""
 const vid = {json.dumps(dy_vid)};
 const needCmt = {need_cmt_js};
 const needPlay = {need_play_js};
 const tStart = Date.now();
 const BUDGET_MS = 50000;
-const _space = "wb dy detail cmt " + Date.now().toString(36) + "-" + Math.floor(Math.random() * 46656).toString(36);
-const task = await createTaskSpace(_space);
 try {{
-  const page = task.page("p1");
-  try {{
-    await page.goto("https://www.douyin.com/", {{ waitUntil: "domcontentloaded", timeout: 22000 }});
-  }} catch (_) {{}}
-  for (let w = 0; w < 5; w++) {{
-    if ((Date.now() - tStart) > BUDGET_MS - 28000) break;
-    try {{
-      const st = await page.evaluate(() => ({{ host: location.hostname || "", rs: document.readyState }}));
-      if (st && st.host.includes("douyin.com") && (st.rs === "complete" || st.rs === "interactive")) break;
-    }} catch (_) {{}}
-    await new Promise((r) => setTimeout(r, 600));
-  }}
+  const _warm = await _openWarmDouyinPage();
+  const page = _warm.page;
   const headText = await page.evaluate(() => (document.title + " " + (document.body?.innerText || "").slice(0, 600))).catch(() => "");
   if (/验证码中间页|拖动滑块|人机验证|安全验证/.test(headText)) {{
     console.log("__WB_JSON__" + JSON.stringify({{ ok: false, blocked: true, error: "抖音弹出验证码，请先在 Ego Lite 手动完成验证后重试", items: [] }}));
@@ -2886,6 +3187,8 @@ try {{
               author: String((c.user && c.user.nickname) || "网友").slice(0, 20),
               content: String(c.text || "").trim().slice(0, 180),
               likes: Number(c.digg_count || 0),
+              replies: Number(c.reply_comment_total || 0),
+              create_time: Number(c.create_time || 0),
             }})).filter((x) => x.content);
             items.sort((a, b) => b.likes - a.likes);
             cmtOut = {{ ok: true, items: items.slice(0, 50), has_more: Boolean(cmtRes.has_more), total: Number(cmtRes.total || items.length) }};
@@ -2925,11 +3228,10 @@ try {{
 }} catch (e) {{
   const em = String(e && e.message || e);
   console.log("__WB_JSON__" + JSON.stringify({{ ok: false, error: /timed out/i.test(em) ? "抖音读取超时，请稍后重试" : ("抖音页面脚本异常：" + em.slice(0, 140)), items: [] }}));
-}} finally {{
-  await task.finish({{ keep: [] }});
 }}
 """
-        dres, derr = _run_ego_js(djs, timeout_sec=65, task_type="creator", task_title=f"读取抖音热评与直链：{dy_vid}")
+        with _EGO_DOUYIN_WARM_LOCK:
+            dres, derr = _run_ego_js(djs, timeout_sec=65, task_type="creator", task_title=f"读取抖音热评与直链：{dy_vid}")
         if derr or not dres:
             if cached_cmt is not None:
                 if include_play:
@@ -2971,40 +3273,23 @@ try {{
                 out_fail["play"] = play_payload
             return out_fail
 
-        parsed_dy: List[Dict[str, Any]] = []
-        seen_dy = set()
-        for it in (cinfo.get("items") or []):
-            c = str(it.get("content") or "").strip()
-            if not c or c in seen_dy:
-                continue
-            seen_dy.add(c)
-            lk = int(it.get("likes") or 0)
-            parsed_dy.append({
-                "author": str(it.get("author") or "网友")[:20],
-                "content": c[:180],
-                "likes": lk,
-                "likes_text": _fmt_cn_count(lk),
-            })
-        parsed_dy.sort(key=lambda x: x["likes"], reverse=True)
-        full_dy = parsed_dy[:50]
-        exhausted = not bool(cinfo.get("has_more")) or len(full_dy) >= 20
-        cache_obj = {
-            "ok": True,
-            "platform": "抖音",
-            "url": target,
-            "items": full_dy,
-            "total_comments": int(cinfo.get("total") or len(full_dy)),
-            "exhausted": exhausted,
-            "cached": False,
-        }
-        if full_dy:
+        sort_mode = "latest" if str(sort or "hot").strip().lower() == "latest" else "hot"
+        cache_obj = _build_cmt_payload(
+            cinfo.get("items") or [],
+            platform="抖音",
+            url=target,
+            sort_mode=sort_mode,
+            max_c=50,
+            total_comments=int(cinfo.get("total") or 0),
+            exhausted=not bool(cinfo.get("has_more")) or len(cinfo.get("items") or []) >= 20,
+            cached=False,
+        )
+        full_dy = cache_obj["items_latest"] if sort_mode == "latest" else cache_obj["items_hot"]
+        if cache_obj["items"]:
             _VIRAL_CMT_CACHE[target] = (now, cache_obj)
         res_dy: Dict[str, Any] = {
-            "ok": True,
-            "platform": "抖音",
-            "url": target,
+            **cache_obj,
             "items": full_dy[:max_c],
-            "total_comments": cache_obj["total_comments"],
             "exhausted": len(full_dy) <= max_c,
             "cached": False,
         }
@@ -3097,26 +3382,38 @@ try {{
     if not res or res.get("blocked"):
         return {"ok": False, "status": "blocked_auth", "error": (res or {}).get("error") or "需登录或验证，已停止读取", "items": []}
 
-    parsed: List[Dict[str, Any]] = []
-    seen = set()
+    raw_items_g: List[Dict[str, Any]] = []
     for it in (res.get("items") or []):
         c = str(it.get("content") or "").strip()
-        if not c or c in seen:
+        if not c:
             continue
-        seen.add(c)
         lk = _parse_cn_count(it.get("likes_text")) or 0
-        parsed.append({
+        rp = _parse_cn_count(it.get("replies_text")) or 0
+        ct = int(it.get("create_time") or 0)
+        raw_items_g.append({
             "author": str(it.get("author") or "网友")[:20],
             "content": c[:180],
             "likes": lk,
             "likes_text": str(it.get("likes_text") or str(lk)),
+            "replies": rp,
+            "replies_text": str(rp),
+            "create_time": ct,
         })
-    parsed.sort(key=lambda x: x["likes"], reverse=True)
-    top = parsed[:max_c]
-    payload = {"ok": True, "platform": plat, "url": target, "items": top, "cached": False}
-    if top:
+    payload = _build_cmt_payload(
+        raw_items_g,
+        platform=plat,
+        url=target,
+        sort_mode=sort_mode,
+        max_c=50,
+        total_comments=len(raw_items_g),
+        exhausted=True,
+        cached=False,
+        native_latest=False,
+    )
+    if payload["items"]:
         _VIRAL_CMT_CACHE[target] = (now, payload)
-    return payload
+    active = payload["items_latest"] if sort_mode == "latest" else payload["items_hot"]
+    return {**payload, "items": active[:max_c]}
 
 
 def batch_fetch_url_top_comments_via_ego(urls: List[str], limit: int = 5) -> Dict[str, Any]:
@@ -3283,25 +3580,13 @@ try {{
 
     if dy_todo and BIN_EGO_BROWSER.exists():
         js_items = json.dumps([{"url": u, "id": vid} for u, vid in dy_todo])
-        js = f"""
+        js = _EGO_WARM_DOUYIN_OPEN_JS + f"""
 const targets = {js_items};
 const tStart = Date.now();
 const BUDGET_MS = 65000;
-const _space = "wb batch cmt " + Date.now().toString(36) + "-" + Math.floor(Math.random() * 46656).toString(36);
-const task = await createTaskSpace(_space);
 try {{
-  const page = task.page("p1");
-  try {{
-    await page.goto("https://www.douyin.com/", {{ waitUntil: "domcontentloaded", timeout: 22000 }});
-  }} catch (_) {{}}
-  for (let w = 0; w < 5; w++) {{
-    if ((Date.now() - tStart) > BUDGET_MS - 35000) break;
-    try {{
-      const st = await page.evaluate(() => ({{ host: location.hostname || "", rs: document.readyState }}));
-      if (st && st.host.includes("douyin.com") && (st.rs === "complete" || st.rs === "interactive")) break;
-    }} catch (_) {{}}
-    await new Promise((r) => setTimeout(r, 600));
-  }}
+  const _warm = await _openWarmDouyinPage();
+  const page = _warm.page;
   const headText = await page.evaluate(() => (document.title + " " + (document.body?.innerText || "").slice(0, 600))).catch(() => "");
   if (/验证码中间页|拖动滑块|人机验证|安全验证/.test(headText)) {{
     console.log("__WB_JSON__" + JSON.stringify({{ ok: false, blocked: true, error: "抖音弹出验证码，请先在 Ego Lite 手动完成验证后重试", out: {{}} }}));
@@ -3374,11 +3659,10 @@ try {{
   }}
 }} catch (e) {{
   console.log("__WB_JSON__" + JSON.stringify({{ ok: false, error: String(e && e.message || e).slice(0, 160), out: {{}} }}));
-}} finally {{
-  await task.finish({{ keep: [] }});
 }}
 """
-        res, err = _run_ego_js(js, timeout_sec=80, task_type="creator", task_title=f"批量预读 {len(dy_todo)} 条爆款热评")
+        with _EGO_DOUYIN_WARM_LOCK:
+            res, err = _run_ego_js(js, timeout_sec=80, task_type="creator", task_title=f"批量预读 {len(dy_todo)} 条爆款热评")
         if res and isinstance(res.get("out"), dict) and res["out"]:
             fallback_err = str(res.get("error") or ("遇到验证已停止" if res.get("blocked") else "暂未读到热评"))
             for u, _ in dy_todo:
@@ -3426,6 +3710,122 @@ try {{
 
 _VIRAL_PLAY_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _VIRAL_PLAY_TTL = 1200  # 20 min
+
+
+_VIRAL_TRANS_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_VIRAL_TRANS_TTL = 3600
+_VIRAL_TRANS_LOCK = threading.Lock()
+
+
+def _find_library_transcript(url: str) -> Optional[Dict[str, Any]]:
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    base_u = raw.split("?")[0].rstrip("/")
+    bv_m = re.search(r"(BV[0-9A-Za-z]{8,14})", raw)
+    dy_m = re.search(r"douyin\.com/(?:video|note)/(\d+)", raw, re.I)
+    conn = db.get_conn()
+    try:
+        row = conn.execute(
+            "SELECT id, title, transcript_text, duration_sec, status FROM materials WHERE is_deleted=0 AND (source_url=? OR source_url LIKE ?) ORDER BY id DESC LIMIT 1",
+            (raw, base_u + "%"),
+        ).fetchone()
+        if not row and bv_m:
+            row = conn.execute(
+                "SELECT id, title, transcript_text, duration_sec, status FROM materials WHERE is_deleted=0 AND source_url LIKE ? ORDER BY id DESC LIMIT 1",
+                (f"%{bv_m.group(1)}%",),
+            ).fetchone()
+        if not row and dy_m:
+            row = conn.execute(
+                "SELECT id, title, transcript_text, duration_sec, status FROM materials WHERE is_deleted=0 AND source_url LIKE ? ORDER BY id DESC LIMIT 1",
+                (f"%{dy_m.group(1)}%",),
+            ).fetchone()
+        if not row:
+            return None
+        txt = str(row["transcript_text"] or "").strip()
+        dur = float(row["duration_sec"] or 0.0)
+        if not txt or db.is_garbage_transcript(txt, dur):
+            return {"in_library": True, "material_id": int(row["id"]), "title": row["title"] or "", "text": "", "duration_sec": dur}
+        return {"in_library": True, "material_id": int(row["id"]), "title": row["title"] or "", "text": txt, "duration_sec": dur}
+    finally:
+        conn.close()
+
+
+def extract_viral_transcript(url: str, extract: bool = False, force: bool = False) -> Dict[str, Any]:
+    """Peek library/cache transcript for a viral video URL, or extract offline on demand (0 yuan, temp dir auto-cleaned)."""
+    target = str(url or "").strip()
+    if not target:
+        return {"ok": False, "error": "缺少视频链接", "text": ""}
+    lib = _find_library_transcript(target)
+    if lib and lib.get("text"):
+        return {"ok": True, "in_library": True, "material_id": lib["material_id"], "text": lib["text"], "duration_sec": lib.get("duration_sec", 0.0), "source": "library", "cached": True}
+    now = time.time()
+    cache_key = target.split("?")[0].rstrip("/")
+    if not force:
+        hit = _VIRAL_TRANS_CACHE.get(cache_key)
+        if hit and (now - hit[0]) < _VIRAL_TRANS_TTL:
+            return {**hit[1], "in_library": bool(lib), "material_id": lib["material_id"] if lib else None, "cached": True}
+    if not extract:
+        return {"ok": True, "in_library": bool(lib), "material_id": lib["material_id"] if lib else None, "text": "", "source": "none", "cached": False}
+    if not BIN_MP4_TEXT.exists():
+        return {"ok": False, "error": "未找到本机 ~/.local/bin/mp4-text", "text": ""}
+    with _VIRAL_TRANS_LOCK:
+        if not force:
+            hit2 = _VIRAL_TRANS_CACHE.get(cache_key)
+            if hit2 and (time.time() - hit2[0]) < _VIRAL_TRANS_TTL:
+                return {**hit2[1], "in_library": bool(lib), "material_id": lib["material_id"] if lib else None, "cached": True}
+        with tempfile.TemporaryDirectory(prefix="wb_vtrans_") as td:
+            tmp_dir = pathlib.Path(td)
+            dl_file: Optional[pathlib.Path] = None
+            is_dy = "douyin.com" in target.lower()
+            if is_dy:
+                try:
+                    pinfo = resolve_viral_play_info_via_ego(target)
+                    psrc = str((pinfo or {}).get("stream_url") or "").strip()
+                    if psrc.startswith("http"):
+                        out_mp4 = tmp_dir / "dy_audio.mp4"
+                        subprocess.run([
+                            "curl", "-sSL", "--max-time", "60",
+                            "-A", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+                            "-H", "Referer: https://www.douyin.com/",
+                            "-o", str(out_mp4), psrc,
+                        ], timeout=65, check=False)
+                        if out_mp4.is_file() and out_mp4.stat().st_size > 8192:
+                            dl_file = out_mp4
+                except Exception:
+                    pass
+            if not dl_file and BIN_DL_VIDEO.exists():
+                cmd = [str(BIN_DL_VIDEO)] + (["--douyin"] if is_dy else []) + ["--out", str(tmp_dir), "-f", "bestaudio[ext=m4a]/bestaudio/worst[ext=mp4]/best", target]
+                subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+                cands = [p for p in tmp_dir.iterdir() if p.is_file() and p.suffix.lower() in (".mp4", ".m4a", ".mp3", ".webm", ".mkv", ".wav") and p.stat().st_size > 4096]
+                if not cands:
+                    cmd2 = [str(BIN_DL_VIDEO)] + (["--douyin"] if is_dy else []) + ["--out", str(tmp_dir), target]
+                    subprocess.run(cmd2, capture_output=True, text=True, timeout=120, check=False)
+                    cands = [p for p in tmp_dir.iterdir() if p.is_file() and p.suffix.lower() in (".mp4", ".m4a", ".mp3", ".webm", ".mkv", ".wav") and p.stat().st_size > 4096]
+                if cands:
+                    dl_file = sorted(cands, key=lambda x: x.stat().st_size, reverse=True)[0]
+            if not dl_file:
+                return {"ok": False, "error": "临时读取音视频失败（可能受平台风控或需要登录），可点「+ 收录进本地仓库」重试", "text": ""}
+            md_dir = tmp_dir / "md"
+            proc = subprocess.run(_mp4_text_cmd(str(dl_file), out_dir=md_dir), capture_output=True, text=True, timeout=240)
+            out_log = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            if proc.returncode != 0:
+                return {"ok": False, "error": f"本机离线转写失败：{out_log[-180:]}", "text": ""}
+            m = re.search(r"->\s*(/[^\n]+\.md)", out_log)
+            md_path = pathlib.Path(m.group(1).strip()) if m else None
+            if not md_path or not md_path.exists():
+                mds = sorted(md_dir.glob("*.md")) if md_dir.is_dir() else []
+                md_path = mds[0] if mds else None
+            if not md_path:
+                return {"ok": False, "error": "转写完成但未生成逐字稿文件", "text": ""}
+            parsed = db.parse_mp4_text_markdown(md_path)
+            txt = str(parsed.get("transcript_text") or "").strip()
+            dur = float(parsed.get("duration_sec") or 0.0)
+            if not txt or db.is_garbage_transcript(txt, dur):
+                return {"ok": False, "error": "这条视频可能是纯音乐或无清晰人声，未识别到有效口播", "text": ""}
+            res_obj = {"ok": True, "text": txt, "duration_sec": dur, "source": "offline_tmp", "cached": False}
+            _VIRAL_TRANS_CACHE[cache_key] = (time.time(), res_obj)
+            return {**res_obj, "in_library": bool(lib), "material_id": lib["material_id"] if lib else None}
 
 
 def resolve_viral_play_info_via_ego(url: str) -> Dict[str, Any]:
@@ -3480,44 +3880,52 @@ def resolve_viral_play_info_via_ego(url: str) -> Dict[str, Any]:
     if not BIN_EGO_BROWSER.exists():
         return {"ok": False, "mode": "external", "error": "未找到本机 ego lite 浏览器，无法取抖音直链播放。"}
 
-    js = f"""
+    js = _EGO_WARM_DOUYIN_OPEN_JS + f"""
 const vid = {json.dumps(vid)};
-const _space = "wb viral play " + Date.now().toString(36) + "-" + Math.floor(Math.random() * 46656).toString(36);
-const task = await createTaskSpace(_space);
+const tStart = Date.now();
+const BUDGET_MS = 32000;
 try {{
-  const page = task.page("p1");
-  await page.goto("https://www.douyin.com/", {{ waitUntil: "domcontentloaded" }});
-  await new Promise((r) => setTimeout(r, 1800));
-  const out = await page.evaluate(async (awemeId) => {{
-    try {{
-      const r = await fetch(`/aweme/v1/web/aweme/detail/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id=${{awemeId}}`, {{ credentials: "include" }});
-      if (!r.ok) return {{ ok: false, error: "HTTP " + r.status }};
-      const d = await r.json();
-      const aw = d && d.aweme_detail;
-      if (!aw || !aw.video) return {{ ok: false, error: "未获取到视频详情" }};
-      const brs = (Array.isArray(aw.video.bit_rate) ? aw.video.bit_rate : [])
-        .filter((b) => b && b.is_bytevc1 === 0 && b.format !== "dash" && b.play_addr && Array.isArray(b.play_addr.url_list) && b.play_addr.url_list.length)
-        .sort((a, b) => (a.bit_rate || 0) - (b.bit_rate || 0));
-      const cands = [];
-      for (const b of brs) for (const u of b.play_addr.url_list) if (u && !/media-video/i.test(u) && !cands.includes(u)) cands.push(u);
-      const paH264 = (aw.video.play_addr_h264 && aw.video.play_addr_h264.url_list) || [];
-      for (const u of paH264) if (u && !/media-video/i.test(u) && !cands.includes(u)) cands.push(u);
-      const pa = (aw.video.play_addr && aw.video.play_addr.url_list) || [];
-      for (const u of pa) if (u && !/media-video/i.test(u) && !cands.includes(u)) cands.push(u);
-      if (!cands.length) return {{ ok: false, error: "未解析到可用播放直链" }};
-      return {{ ok: true, stream_url: cands[0], stream_urls: cands.slice(0, 8) }};
-    }} catch (e) {{
-      return {{ ok: false, error: String(e && e.message || e).slice(0, 120) }};
-    }}
+  const _warm = await _openWarmDouyinPage();
+  const page = _warm.page;
+  if (!_warm.reused) await new Promise((r) => setTimeout(r, 1200));
+  await page.evaluate((awemeId) => {{
+    window.__wbDyPlay = {{ done: false, ok: false, error: "" }};
+    (async () => {{
+      try {{
+        const r = await fetch(`/aweme/v1/web/aweme/detail/?device_platform=webapp&aid=6383&channel=channel_pc_web&aweme_id=${{awemeId}}`, {{ credentials: "include" }});
+        if (!r.ok) {{ window.__wbDyPlay = {{ done: true, ok: false, error: "HTTP " + r.status }}; return; }}
+        const d = await r.json();
+        const aw = d && d.aweme_detail;
+        if (!aw || !aw.video) {{ window.__wbDyPlay = {{ done: true, ok: false, error: "未获取到视频详情" }}; return; }}
+        const brs = (Array.isArray(aw.video.bit_rate) ? aw.video.bit_rate : [])
+          .filter((b) => b && b.is_bytevc1 === 0 && b.format !== "dash" && b.play_addr && Array.isArray(b.play_addr.url_list) && b.play_addr.url_list.length)
+          .sort((a, b) => (a.bit_rate || 0) - (b.bit_rate || 0));
+        const cands = [];
+        for (const b of brs) for (const u of b.play_addr.url_list) if (u && !/media-video/i.test(u) && !cands.includes(u)) cands.push(u);
+        const paH264 = (aw.video.play_addr_h264 && aw.video.play_addr_h264.url_list) || [];
+        for (const u of paH264) if (u && !/media-video/i.test(u) && !cands.includes(u)) cands.push(u);
+        const pa = (aw.video.play_addr && aw.video.play_addr.url_list) || [];
+        for (const u of pa) if (u && !/media-video/i.test(u) && !cands.includes(u)) cands.push(u);
+        if (!cands.length) {{ window.__wbDyPlay = {{ done: true, ok: false, error: "未解析到可用播放直链" }}; return; }}
+        window.__wbDyPlay = {{ done: true, ok: true, stream_url: cands[0], stream_urls: cands.slice(0, 8) }};
+      }} catch (e) {{
+        window.__wbDyPlay = {{ done: true, ok: false, error: String(e && e.message || e).slice(0, 120) }};
+      }}
+    }})();
   }}, vid);
-  console.log("__WB_JSON__" + JSON.stringify(out));
+  let out = null;
+  while ((Date.now() - tStart) < BUDGET_MS - 1500) {{
+    await new Promise((r) => setTimeout(r, 450));
+    const snap = await page.evaluate(() => (window.__wbDyPlay && window.__wbDyPlay.done ? window.__wbDyPlay : null)).catch(() => null);
+    if (snap) {{ out = snap; break; }}
+  }}
+  console.log("__WB_JSON__" + JSON.stringify(out || {{ ok: false, error: "读取抖音直链超时，请稍后重试" }}));
 }} catch (e) {{
   console.log("__WB_JSON__" + JSON.stringify({{ ok: false, error: String(e && e.message || e).slice(0, 120) }}));
-}} finally {{
-  await task.finish({{ keep: [] }});
 }}
 """
-    res, err = _run_ego_js(js, timeout_sec=35, task_type="creator", task_title=f"读取原视频直链：{vid}")
+    with _EGO_DOUYIN_WARM_LOCK:
+        res, err = _run_ego_js(js, timeout_sec=40, task_type="creator", task_title=f"读取原视频直链：{vid}")
     if err or not res or not res.get("ok") or not res.get("stream_url"):
         return {
             "ok": False,
